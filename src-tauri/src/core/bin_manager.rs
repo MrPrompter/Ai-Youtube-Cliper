@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
-use crate::core::whisper_worker::{reset_ffmpeg_encoder_cache, resolve_project_root};
+use crate::core::whisper_worker::{
+    get_app_data_dir, is_installed_app_dir, reset_ffmpeg_encoder_cache, resolve_data_dir,
+    resolve_models_dir, resolve_project_root, resolve_requirements_txt,
+};
 use crate::logger::AppLogger;
 use crate::models::{apply_low_priority_no_window, CancellationToken};
 
@@ -101,12 +104,15 @@ pub fn try_writable_dir(candidate: &Path) -> bool {
     }
 }
 
-/// Resolves `<install_dir>/bin/` when writable, falling back to `app_data_dir()/bin/`.
+/// Resolves `<install_dir>/bin/` when writable (and not an installed NSIS / Program Files folder),
+/// falling back to `app_data_dir()/bin/`.
 pub fn resolve_bin_dir_with(exe_parent: Option<&Path>, app_data_dir: Option<&Path>) -> PathBuf {
     if let Some(parent) = exe_parent {
-        let portable_bin = parent.join("bin");
-        if try_writable_dir(&portable_bin) {
-            return portable_bin;
+        if !is_installed_app_dir(Some(parent)) {
+            let portable_bin = parent.join("bin");
+            if try_writable_dir(&portable_bin) {
+                return portable_bin;
+            }
         }
     }
 
@@ -244,11 +250,179 @@ pub fn ytdlp_command() -> (Command, bool) {
         apply_bin_env(&mut cmd);
         (cmd, true)
     } else {
-        let mut cmd = Command::new("python");
+        let mut cmd = python_command();
         cmd.args(["-m", "yt_dlp"]);
-        apply_bin_env(&mut cmd);
         (cmd, false)
     }
+}
+
+pub fn python_exe_name() -> &'static str {
+    if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python"
+    }
+}
+
+/// Returns the managed virtual environment directory under `app_data_dir()/.venv`.
+pub fn venv_dir() -> PathBuf {
+    get_app_data_dir()
+        .unwrap_or_else(resolve_data_dir)
+        .join(".venv")
+}
+
+/// Returns the Python executable path inside a given virtual environment root.
+pub fn venv_python_path_in(venv_root: &Path) -> PathBuf {
+    if cfg!(windows) {
+        venv_root.join("Scripts").join("python.exe")
+    } else {
+        venv_root.join("bin").join("python")
+    }
+}
+
+/// Returns `app_data_dir()/.venv/Scripts/python.exe` (or `.venv/bin/python` on Unix).
+pub fn venv_python_path() -> PathBuf {
+    venv_python_path_in(&venv_dir())
+}
+
+/// Returns `true` when `path` points to the Microsoft Store `WindowsApps` Python alias stub.
+pub fn is_windows_apps_stub(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    lower.contains("\\microsoft\\windowsapps\\")
+}
+
+fn verify_python_executable(candidate: &Path) -> Option<PathBuf> {
+    if is_windows_apps_stub(candidate) {
+        return None;
+    }
+    let mut cmd = Command::new(candidate);
+    cmd.args(["-c", "import sys; print(sys.executable)"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    apply_low_priority_no_window(&mut cmd);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if resolved.is_empty() {
+        return None;
+    }
+    let resolved_path = PathBuf::from(resolved);
+    if is_windows_apps_stub(&resolved_path) || !resolved_path.is_file() {
+        return None;
+    }
+    Some(resolved_path)
+}
+
+/// Discovers a usable base Python 3 interpreter on the host (excluding Windows Store aliases).
+pub fn resolve_system_python() -> Option<PathBuf> {
+    if let Some(raw_path) = std::env::var_os("PATH") {
+        for entry in std::env::split_paths(&raw_path) {
+            let candidate = entry.join(python_exe_name());
+            if candidate.is_file() && !is_windows_apps_stub(&candidate) {
+                if let Some(verified) = verify_python_executable(&candidate) {
+                    return Some(verified);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let mut py_launcher = Command::new("py");
+        py_launcher
+            .args(["-3", "-c", "import sys; print(sys.executable)"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        apply_low_priority_no_window(&mut py_launcher);
+        if let Ok(out) = py_launcher.output() {
+            if out.status.success() {
+                let exe = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let exe_path = PathBuf::from(&exe);
+                if !exe.is_empty() && !is_windows_apps_stub(&exe_path) && exe_path.is_file() {
+                    return Some(exe_path);
+                }
+            }
+        }
+
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+            roots.push(PathBuf::from(local_app).join("Programs").join("Python"));
+        }
+        if let Some(prog_files) = std::env::var_os("ProgramFiles") {
+            roots.push(PathBuf::from(prog_files));
+        }
+        roots.push(PathBuf::from("C:\\"));
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for root in roots {
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("python3") {
+                        let py = entry.path().join("python.exe");
+                        if py.is_file() {
+                            candidates.push(py);
+                        }
+                    }
+                }
+            }
+        }
+        // Prefer highest minor version (e.g. Python312 before Python311)
+        candidates.sort();
+        candidates.reverse();
+        for cand in candidates {
+            if let Some(verified) = verify_python_executable(&cand) {
+                return Some(verified);
+            }
+        }
+    }
+
+    None
+}
+
+/// Checks whether `python_exe` can import both `faster_whisper` and `onnxruntime`.
+pub fn python_has_required_packages(python_exe: &Path) -> bool {
+    let mut cmd = Command::new(python_exe);
+    cmd.args([
+        "-c",
+        "import importlib.util, sys; sys.exit(0 if (importlib.util.find_spec('faster_whisper') is not None and importlib.util.find_spec('onnxruntime') is not None) else 1)",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    apply_bin_env(&mut cmd);
+    apply_low_priority_no_window(&mut cmd);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Resolves the preferred Python interpreter, preferring `app_data_dir()/.venv/Scripts/python.exe`
+/// over system Python.
+pub fn resolve_python() -> Option<PathBuf> {
+    let venv_py = venv_python_path();
+    if venv_py.is_file() {
+        return Some(venv_py);
+    }
+    resolve_system_python()
+}
+
+/// Builds a `Command` targeting the preferred Python interpreter (`app_data_dir()/.venv` first),
+/// with `<bin_dir>` prepended to `PATH` and writable data/models env vars configured.
+pub fn python_command() -> Command {
+    let bin = resolve_python().unwrap_or_else(|| PathBuf::from(python_exe_name()));
+    let mut cmd = Command::new(bin);
+    apply_bin_env(&mut cmd);
+    cmd.env("YTTCLIPER_DATA_DIR", resolve_data_dir());
+    cmd.env("YTTCLIPER_MODELS_DIR", resolve_models_dir());
+    cmd
+}
+
+fn has_usable_python_env() -> bool {
+    let venv_py = venv_python_path();
+    if venv_py.is_file() {
+        return python_has_required_packages(&venv_py);
+    }
+    resolve_system_python().is_some_and(|sys_py| python_has_required_packages(&sys_py))
 }
 
 pub fn is_setup_in_progress() -> bool {
@@ -332,83 +506,314 @@ pub fn start_background_tool_setup(app: AppHandle) {
         let missing_ffprobe = resolve_ffprobe().is_none();
         let missing_ytdlp = resolve_ytdlp().is_none();
         let missing_aria2c = resolve_aria2c().is_none();
+        let need_python_env = !has_usable_python_env();
 
-        if !missing_ffmpeg && !missing_ffprobe && !missing_ytdlp && !missing_aria2c {
+        if !missing_ffmpeg
+            && !missing_ffprobe
+            && !missing_ytdlp
+            && !missing_aria2c
+            && !need_python_env
+        {
             mark_finished(None, false);
             return;
         }
 
-        if !try_writable_dir(&dir) {
-            AppLogger::warn(format!(
-                "Tool setup skipped: portable bin directory is not writable ({})",
-                dir.display()
-            ));
-            mark_finished(None, false);
-            return;
-        }
-
-        cleanup_stale_part_files(&dir);
-
-        let mut missing_labels: Vec<&str> = Vec::new();
-        if missing_ffmpeg {
-            missing_labels.push("ffmpeg.exe");
-        }
-        if missing_ffprobe {
-            missing_labels.push("ffprobe.exe");
-        }
-        if missing_ytdlp {
-            missing_labels.push("yt-dlp.exe");
-        }
-        if missing_aria2c {
-            missing_labels.push("aria2c.exe");
-        }
-
-        AppLogger::info(format!(
-            "Auto-installing missing media tools ({}) into {}",
-            missing_labels.join(", "),
-            dir.display()
-        ));
-
-        let agent = build_http_agent();
-
-        // 1. FFmpeg & FFprobe (single BtbN LGPL ZIP archive)
-        if missing_ffmpeg || missing_ffprobe {
-            let label = match (missing_ffmpeg, missing_ffprobe) {
-                (true, true) => "FFmpeg & FFprobe",
-                (true, false) => "FFmpeg",
-                (false, true) => "FFprobe",
-                _ => "FFmpeg",
-            };
-            if let Err(err) = install_ffmpeg_bundle(
-                &agent,
-                &app,
-                &dir,
-                missing_ffmpeg,
-                missing_ffprobe,
-            ) {
-                AppLogger::warn(format!("Auto-setup for {} failed: {}", label, err));
+        if missing_ffmpeg || missing_ffprobe || missing_ytdlp || missing_aria2c {
+            if !try_writable_dir(&dir) {
+                AppLogger::warn(format!(
+                    "Tool setup skipped: portable bin directory is not writable ({})",
+                    dir.display()
+                ));
             } else {
-                reset_ffmpeg_encoder_cache();
+                cleanup_stale_part_files(&dir);
+
+                let mut missing_labels: Vec<&str> = Vec::new();
+                if missing_ffmpeg {
+                    missing_labels.push("ffmpeg.exe");
+                }
+                if missing_ffprobe {
+                    missing_labels.push("ffprobe.exe");
+                }
+                if missing_ytdlp {
+                    missing_labels.push("yt-dlp.exe");
+                }
+                if missing_aria2c {
+                    missing_labels.push("aria2c.exe");
+                }
+
+                AppLogger::info(format!(
+                    "Auto-installing missing media tools ({}) into {}",
+                    missing_labels.join(", "),
+                    dir.display()
+                ));
+
+                let agent = build_http_agent();
+
+                // 1. FFmpeg & FFprobe (single BtbN LGPL ZIP archive)
+                if missing_ffmpeg || missing_ffprobe {
+                    let label = match (missing_ffmpeg, missing_ffprobe) {
+                        (true, true) => "FFmpeg & FFprobe",
+                        (true, false) => "FFmpeg",
+                        (false, true) => "FFprobe",
+                        _ => "FFmpeg",
+                    };
+                    if let Err(err) = install_ffmpeg_bundle(
+                        &agent,
+                        &app,
+                        &dir,
+                        missing_ffmpeg,
+                        missing_ffprobe,
+                    ) {
+                        AppLogger::warn(format!("Auto-setup for {} failed: {}", label, err));
+                    } else {
+                        reset_ffmpeg_encoder_cache();
+                    }
+                }
+
+                // 2. yt-dlp.exe
+                if missing_ytdlp {
+                    if let Err(err) = install_ytdlp(&agent, &app, &dir) {
+                        AppLogger::warn(format!("Auto-setup for yt-dlp failed: {}", err));
+                    }
+                }
+
+                // 3. aria2c.exe
+                if missing_aria2c {
+                    if let Err(err) = install_aria2c(&agent, &app, &dir) {
+                        AppLogger::warn(format!("Auto-setup for aria2c failed: {}", err));
+                    }
+                }
             }
         }
 
-        // 2. yt-dlp.exe
-        if missing_ytdlp {
-            if let Err(err) = install_ytdlp(&agent, &app, &dir) {
-                AppLogger::warn(format!("Auto-setup for yt-dlp failed: {}", err));
-            }
-        }
-
-        // 3. aria2c.exe
-        if missing_aria2c {
-            if let Err(err) = install_aria2c(&agent, &app, &dir) {
-                AppLogger::warn(format!("Auto-setup for aria2c failed: {}", err));
+        if need_python_env {
+            if let Err(err) = install_python_venv(&app) {
+                AppLogger::warn(format!("Background Python environment setup issue: {}", err));
             }
         }
 
         mark_finished(Some(&app), true);
-        AppLogger::info("Background media tool setup finished.");
+        AppLogger::info("Background tool & environment setup finished.");
     });
+}
+
+fn install_python_venv(app: &AppHandle) -> Result<(), String> {
+    let venv_root = venv_dir();
+    let venv_py = venv_python_path_in(&venv_root);
+    let mut last_at = Instant::now();
+    let mut last_pct = -1.0f32;
+
+    emit_throttled_progress(
+        app,
+        "Python environment",
+        5.0,
+        "Checking Python environment...",
+        &mut last_at,
+        &mut last_pct,
+        true,
+    );
+
+    if !venv_py.is_file() {
+        let base_py = resolve_system_python().ok_or_else(|| {
+            "No Python 3.11+ interpreter found on system. Please install Python 3.11+ so AI YouTube Cliper can create its local .venv automatically.".to_string()
+        })?;
+
+        AppLogger::info(format!(
+            "Creating local Python virtual environment at {} using {}",
+            venv_root.display(),
+            base_py.display()
+        ));
+        emit_throttled_progress(
+            app,
+            "Python environment",
+            10.0,
+            "Creating Python virtual environment (.venv)...",
+            &mut last_at,
+            &mut last_pct,
+            true,
+        );
+
+        if let Some(parent) = venv_root.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create app data directory for .venv: {}", e))?;
+        }
+
+        let mut venv_cmd = Command::new(&base_py);
+        venv_cmd
+            .args(["-m", "venv"])
+            .arg(&venv_root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        apply_low_priority_no_window(&mut venv_cmd);
+
+        let out = venv_cmd
+            .output()
+            .map_err(|e| format!("Failed to spawn Python venv creation: {}", e))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("Failed to create .venv: {}", stderr.trim()));
+        }
+    }
+
+    if !venv_py.is_file() {
+        return Err(format!(
+            "Virtual environment Python executable missing at {}",
+            venv_py.display()
+        ));
+    }
+
+    let req_path = resolve_requirements_txt();
+    if !req_path.is_file() {
+        return Err(format!(
+            "requirements.txt not found at {}",
+            req_path.display()
+        ));
+    }
+
+    AppLogger::info(format!(
+        "Installing Python packages from {} into {}",
+        req_path.display(),
+        venv_root.display()
+    ));
+    AppLogger::emit_cmd_line(
+        "CMD",
+        "info",
+        format!(
+            "\"{}\" -m pip install --disable-pip-version-check -r \"{}\"",
+            venv_py.display(),
+            req_path.display()
+        ),
+    );
+
+    emit_throttled_progress(
+        app,
+        "Python environment",
+        20.0,
+        "Installing Python worker packages (requirements.txt)...",
+        &mut last_at,
+        &mut last_pct,
+        true,
+    );
+
+    let mut pip_cmd = Command::new(&venv_py);
+    pip_cmd
+        .args(["-m", "pip", "install", "--disable-pip-version-check", "-r"])
+        .arg(&req_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_bin_env(&mut pip_cmd);
+    apply_low_priority_no_window(&mut pip_cmd);
+
+    let mut child = pip_cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch pip install in .venv: {}", e))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let err_handle = thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(s) = stderr_pipe {
+            for line in BufReader::new(s).lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    AppLogger::emit_cmd_line("PYTHON", "stderr", trimmed);
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(trimmed);
+                }
+            }
+        }
+        buf
+    });
+
+    let mut pct: f32 = 22.0;
+    if let Some(s) = stdout_pipe {
+        for line in BufReader::new(s).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            AppLogger::emit_cmd_line("PYTHON", "stdout", trimmed);
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("collecting ") {
+                pct = (pct + 4.0).min(60.0);
+                emit_throttled_progress(
+                    app,
+                    "Python environment",
+                    pct,
+                    trimmed,
+                    &mut last_at,
+                    &mut last_pct,
+                    false,
+                );
+            } else if lower.starts_with("downloading ") {
+                pct = (pct + 3.0).min(75.0);
+                emit_throttled_progress(
+                    app,
+                    "Python environment",
+                    pct,
+                    "Downloading Python packages...",
+                    &mut last_at,
+                    &mut last_pct,
+                    false,
+                );
+            } else if lower.starts_with("installing collected packages") {
+                pct = 82.0;
+                emit_throttled_progress(
+                    app,
+                    "Python environment",
+                    pct,
+                    "Installing Python packages...",
+                    &mut last_at,
+                    &mut last_pct,
+                    true,
+                );
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for pip install: {}", e))?;
+    let err_txt = err_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        return Err(format!(
+            "pip install -r requirements.txt failed: {}",
+            err_txt.trim()
+        ));
+    }
+
+    emit_throttled_progress(
+        app,
+        "Python environment",
+        95.0,
+        "Verifying Python environment...",
+        &mut last_at,
+        &mut last_pct,
+        true,
+    );
+
+    if !python_has_required_packages(&venv_py) {
+        return Err("Python packages installed, but faster_whisper or onnxruntime import check failed.".to_string());
+    }
+
+    AppLogger::info(format!(
+        "Python virtual environment ready ({})",
+        venv_py.display()
+    ));
+    emit_throttled_progress(
+        app,
+        "Python environment",
+        100.0,
+        "Python environment ready",
+        &mut last_at,
+        &mut last_pct,
+        true,
+    );
+    Ok(())
 }
 
 fn build_http_agent() -> ureq::Agent {
@@ -1052,6 +1457,32 @@ mod tests {
         assert_eq!(std::fs::read(&out_ff).unwrap(), b"dummy-ffmpeg");
         assert_eq!(std::fs::read(&out_fp).unwrap(), b"dummy-ffprobe");
         assert!(!tmp.join("LICENSE.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_program_files_bin_dir_and_venv_helpers() {
+        let tmp = std::env::temp_dir().join(format!("ytt_pf_bin_test_{}", std::process::id()));
+        let app_data = tmp.join("AppData");
+        let pf_dir = PathBuf::from(r"C:\Program Files\AI YouTube Cliper");
+
+        let resolved = resolve_bin_dir_with(Some(&pf_dir), Some(&app_data));
+        assert_eq!(resolved, app_data.join("bin"));
+
+        let venv_py = venv_python_path_in(&app_data.join(".venv"));
+        if cfg!(windows) {
+            assert_eq!(venv_py, app_data.join(".venv").join("Scripts").join("python.exe"));
+        } else {
+            assert_eq!(venv_py, app_data.join(".venv").join("bin").join("python"));
+        }
+
+        assert!(is_windows_apps_stub(Path::new(
+            r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\python.exe"
+        )));
+        assert!(!is_windows_apps_stub(Path::new(
+            r"C:\Users\alice\AppData\Local\Programs\Python\Python312\python.exe"
+        )));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

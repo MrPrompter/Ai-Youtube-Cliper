@@ -8,8 +8,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::core::bin_manager::{
-    apply_bin_env, ffmpeg_command, ffprobe_command, portable_ytdlp_path, resolve_aria2c,
-    resolve_ytdlp, wait_for_setup, ytdlp_command,
+    apply_bin_env, ffmpeg_command, ffprobe_command, portable_ytdlp_path, python_command,
+    resolve_aria2c, resolve_ytdlp, wait_for_setup, ytdlp_command,
 };
 use crate::logger::AppLogger;
 use crate::models::{apply_low_priority_no_window, format_file_size, CancellationToken, DownloadStatus};
@@ -874,10 +874,9 @@ impl Downloader {
         }
 
         if use_pip {
-            let mut pip_cmd = Command::new("python");
+            let mut pip_cmd = python_command();
             pip_cmd.args(["-m", "pip", "install", "-U", "yt-dlp"]);
             AppLogger::emit_cmd_line("CMD", "info", "python -m pip install -U yt-dlp");
-            apply_bin_env(&mut pip_cmd);
             apply_low_priority_no_window(&mut pip_cmd);
             pip_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -963,7 +962,7 @@ print(json.dumps({
 }))
 "#;
 
-        let mut cmd = Command::new("python");
+        let mut cmd = python_command();
         cmd.args(["-c", py_script, &api_url]);
         apply_low_priority_no_window(&mut cmd);
         let out = cmd
@@ -1043,7 +1042,7 @@ for u in urls:
 sys.exit(1)
 "#;
 
-        let mut cmd = Command::new("python");
+        let mut cmd = python_command();
         cmd.args(["-c", py_script])
             .arg(out_jpg)
             .args(&candidates);

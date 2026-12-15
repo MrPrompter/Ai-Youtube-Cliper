@@ -67,8 +67,35 @@ def ensure_speaker_model(custom_path: str | None = None) -> str | None:
     if custom_path and os.path.isfile(custom_path):
         return custom_path
 
-    models_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
-    os.makedirs(models_dir, exist_ok=True)
+    candidate_dirs = []
+    env_models_dir = os.environ.get("YTTCLIPER_MODELS_DIR", "").strip()
+    if env_models_dir:
+        candidate_dirs.append(env_models_dir)
+    candidate_dirs.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "models"))
+    app_data_root = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    candidate_dirs.append(os.path.join(app_data_root, "com.aiyoutubecliper.app", "data", "models"))
+
+    models_dir = None
+    for d in candidate_dirs:
+        if os.path.isfile(os.path.join(d, DEFAULT_MODEL_NAME)):
+            models_dir = d
+            break
+    if models_dir is None:
+        for d in candidate_dirs:
+            try:
+                os.makedirs(d, exist_ok=True)
+                probe = os.path.join(d, f".write_probe_{os.getpid()}")
+                with open(probe, "wb") as pf:
+                    pf.write(b"ok")
+                os.remove(probe)
+                models_dir = d
+                break
+            except OSError:
+                continue
+    if models_dir is None:
+        models_dir = candidate_dirs[-1]
+        os.makedirs(models_dir, exist_ok=True)
+
     target = os.path.join(models_dir, DEFAULT_MODEL_NAME)
     if os.path.isfile(target) and os.path.getsize(target) > 1_000_000:
         return target

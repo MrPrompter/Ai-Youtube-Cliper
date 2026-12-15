@@ -1,11 +1,11 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::thread;
 use serde_json::Value;
 
-use crate::core::bin_manager::{apply_bin_env, ffmpeg_command};
+use crate::core::bin_manager::{ffmpeg_command, python_command};
 use crate::core::whisper_worker::resolve_peak_analyzer_script;
 use crate::logger::AppLogger;
 use crate::models::{apply_low_priority_no_window, format_hms, AudioPeak, CancellationToken};
@@ -66,14 +66,13 @@ impl AudioDspAnalyzer {
             "info",
             format!("python -u \"{}\" --audio \"{}\"", script_path.display(), audio_path.display()),
         );
-        let mut cmd = Command::new("python");
+        let mut cmd = python_command();
         cmd.arg("-u")
             .arg(script_path)
             .arg("--audio")
             .arg(audio_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        apply_bin_env(&mut cmd);
         apply_low_priority_no_window(&mut cmd);
 
         let mut child = cmd

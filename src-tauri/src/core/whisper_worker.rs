@@ -7,7 +7,7 @@ use std::thread;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::core::bin_manager::{apply_bin_env, ffmpeg_command};
+use crate::core::bin_manager::{ffmpeg_command, python_command};
 use crate::logger::AppLogger;
 use crate::models::{
     apply_low_priority_no_window, CancellationToken, Segment, TranscriptionResult,
@@ -66,10 +66,71 @@ pub struct FfmpegHwEncoders {
 
 static CACHED_GPU_INFO: OnceLock<GpuInfo> = OnceLock::new();
 static CACHED_FFMPEG_ENCODERS: Mutex<Option<FfmpegHwEncoders>> = Mutex::new(None);
+static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn reset_ffmpeg_encoder_cache() {
     if let Ok(mut guard) = CACHED_FFMPEG_ENCODERS.lock() {
         *guard = None;
+    }
+}
+
+/// Registers Tauri runtime directories (`app_data_dir` and `resource_dir`) once on startup.
+pub fn init_runtime_paths(app_data_dir: Option<PathBuf>, resource_dir: Option<PathBuf>) {
+    if let Some(dir) = app_data_dir {
+        let _ = APP_DATA_DIR.set(dir);
+    }
+    if let Some(dir) = resource_dir {
+        let _ = RESOURCE_DIR.set(dir);
+    }
+}
+
+pub fn get_app_data_dir() -> Option<PathBuf> {
+    APP_DATA_DIR.get().cloned()
+}
+
+pub fn get_resource_dir() -> Option<PathBuf> {
+    RESOURCE_DIR.get().cloned()
+}
+
+/// Returns `true` when `path` is inside Windows `Program Files` or `Program Files (x86)`.
+pub fn is_program_files_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    lower.contains("\\program files\\")
+        || lower.contains("\\program files (x86)\\")
+        || lower.ends_with("\\program files")
+        || lower.ends_with("\\program files (x86)")
+}
+
+/// Returns `true` when running from an installed build (e.g. `Program Files` or NSIS `uninstall.exe` present).
+pub fn is_installed_app_dir(exe_parent: Option<&Path>) -> bool {
+    if let Some(parent) = exe_parent {
+        if is_program_files_path(parent) || parent.join("uninstall.exe").exists() {
+            return true;
+        }
+        let lower = parent.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+        let in_cargo_target = lower.contains("\\target\\debug") || lower.contains("\\target\\release");
+        if !in_cargo_target
+            && (parent.join("_up_").join("workers").exists()
+                || parent.join("resources").join("_up_").join("workers").exists())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".write_probe_{}", std::process::id()));
+    match std::fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -87,30 +148,111 @@ pub fn resolve_project_root() -> PathBuf {
     PathBuf::from(".")
 }
 
+/// Resolves a bundled resource file (`../workers/*.py`, `../requirements.txt`) in installed builds
+/// (checking `resource_dir/_up_`, `resource_dir`, `exe_parent`), falling back to the dev project root.
+pub fn resolve_resource_file_with(
+    rel_parts: &[&str],
+    resource_dir: Option<&Path>,
+    exe_parent: Option<&Path>,
+) -> PathBuf {
+    let mut rel = PathBuf::new();
+    for part in rel_parts {
+        rel.push(part);
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(res) = resource_dir {
+        candidates.push(res.join("_up_").join(&rel));
+        candidates.push(res.join(&rel));
+    }
+    if let Some(exe) = exe_parent {
+        candidates.push(exe.join("_up_").join(&rel));
+        candidates.push(exe.join(&rel));
+        candidates.push(exe.join("resources").join("_up_").join(&rel));
+        candidates.push(exe.join("resources").join(&rel));
+    }
+    candidates.push(PathBuf::from(".").join(&rel));
+    candidates.push(PathBuf::from("..").join(&rel));
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(&rel));
+
+    for candidate in &candidates {
+        if candidate.exists() {
+            return candidate.clone();
+        }
+    }
+
+    if let Some(res) = resource_dir {
+        return res.join("_up_").join(&rel);
+    }
+    PathBuf::from(".").join(&rel)
+}
+
+fn resolve_resource_file(rel_parts: &[&str]) -> PathBuf {
+    let res = get_resource_dir();
+    let exe_parent = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    resolve_resource_file_with(rel_parts, res.as_deref(), exe_parent.as_deref())
+}
+
 pub fn resolve_worker_script() -> PathBuf {
-    resolve_project_root()
-        .join("workers")
-        .join("transcribe_worker.py")
+    resolve_resource_file(&["workers", "transcribe_worker.py"])
 }
 
 pub fn resolve_peak_analyzer_script() -> PathBuf {
-    resolve_project_root()
-        .join("workers")
-        .join("peak_analyzer.py")
+    resolve_resource_file(&["workers", "peak_analyzer.py"])
 }
 
 pub fn resolve_speaker_brain_script() -> PathBuf {
-    resolve_project_root()
-        .join("workers")
-        .join("speaker_brain.py")
+    resolve_resource_file(&["workers", "speaker_brain.py"])
+}
+
+pub fn resolve_requirements_txt() -> PathBuf {
+    resolve_resource_file(&["requirements.txt"])
+}
+
+/// Resolves the writable `data/` directory, defaulting to `app_data_dir()/data` when installed
+/// (e.g. under `C:\Program Files\`) so UAC permissions never block writes.
+pub fn resolve_data_dir() -> PathBuf {
+    let exe_parent = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let app_data = get_app_data_dir();
+
+    if is_installed_app_dir(exe_parent.as_deref()) {
+        if let Some(ref d) = app_data {
+            let data = d.join("data");
+            let _ = std::fs::create_dir_all(&data);
+            return data;
+        }
+    }
+
+    let dev_data = resolve_project_root().join("data");
+    if !is_program_files_path(&dev_data) && dir_is_writable(&dev_data) {
+        return dev_data;
+    }
+
+    if let Some(d) = app_data {
+        let data = d.join("data");
+        let _ = std::fs::create_dir_all(&data);
+        return data;
+    }
+
+    dev_data
+}
+
+pub fn resolve_models_dir() -> PathBuf {
+    let dir = resolve_data_dir().join("models");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 pub fn resolve_session_cache_dir() -> PathBuf {
-    resolve_project_root().join("data").join("session_cache")
+    resolve_data_dir().join("session_cache")
 }
 
 pub fn resolve_crash_log_path() -> PathBuf {
-    resolve_project_root().join("crash.log")
+    resolve_data_dir().join("crash.log")
 }
 
 fn parse_nvidia_smi_output(stdout: &str) -> Option<GpuInfo> {
@@ -327,9 +469,8 @@ if importlib.util.find_spec("torch_directml") is not None:
 print(json.dumps(res))
 "#;
 
-    let mut py_cmd = Command::new("python");
+    let mut py_cmd = python_command();
     py_cmd.args(["-c", probe_py]);
-    apply_bin_env(&mut py_cmd);
     apply_low_priority_no_window(&mut py_cmd);
 
     let (python_ready, cuda_available, amd_accel_available) = match py_cmd.output() {
@@ -423,7 +564,7 @@ impl WhisperWorkerRunner {
             _ => "en",
         };
 
-        let mut cmd = Command::new("python");
+        let mut cmd = python_command();
         cmd.arg("-u")
             .arg(&worker_script)
             .arg("--audio")
@@ -457,7 +598,6 @@ impl WhisperWorkerRunner {
                 lang_arg
             ),
         );
-        apply_bin_env(&mut cmd);
         apply_low_priority_no_window(&mut cmd);
 
         let mut child = cmd
@@ -744,7 +884,7 @@ impl SpeakerBrainRunner {
             return Err(format!("Speaker brain script not found at: {}", script.display()));
         }
 
-        let mut cmd = Command::new("python");
+        let mut cmd = python_command();
         cmd.arg("-u")
             .arg(&script)
             .arg("--audio")
@@ -780,7 +920,6 @@ impl SpeakerBrainRunner {
                     .unwrap_or_default()
             ),
         );
-        apply_bin_env(&mut cmd);
         apply_low_priority_no_window(&mut cmd);
 
         let mut child = cmd
@@ -917,5 +1056,51 @@ mod tests {
         assert!(info.available);
         assert_eq!(info.vendor, GpuVendor::Nvidia);
         assert_eq!(info.display_label, "RTX 3070 (8GB VRAM)");
+    }
+
+    #[test]
+    fn test_is_program_files_path() {
+        assert!(is_program_files_path(Path::new(
+            r"C:\Program Files\AI YouTube Cliper"
+        )));
+        assert!(is_program_files_path(Path::new(
+            r"C:\Program Files (x86)\AI YouTube Cliper"
+        )));
+        assert!(!is_program_files_path(Path::new(
+            r"C:\Users\alice\AppData\Roaming\com.aiyoutubecliper.app"
+        )));
+    }
+
+    #[test]
+    fn test_resolve_resource_file_with_tauri_up_and_direct() {
+        let tmp = std::env::temp_dir().join(format!("ytt_res_test_{}", std::process::id()));
+        let res_up = tmp.join("res_up");
+        let up_workers = res_up.join("_up_").join("workers");
+        std::fs::create_dir_all(&up_workers).unwrap();
+        let worker_up = up_workers.join("transcribe_worker.py");
+        let req_up = res_up.join("_up_").join("requirements.txt");
+        std::fs::write(&worker_up, b"# worker").unwrap();
+        std::fs::write(&req_up, b"faster-whisper\n").unwrap();
+
+        assert_eq!(
+            resolve_resource_file_with(&["workers", "transcribe_worker.py"], Some(&res_up), None),
+            worker_up
+        );
+        assert_eq!(
+            resolve_resource_file_with(&["requirements.txt"], Some(&res_up), None),
+            req_up
+        );
+
+        let res_direct = tmp.join("res_direct");
+        let direct_workers = res_direct.join("workers");
+        std::fs::create_dir_all(&direct_workers).unwrap();
+        let worker_direct = direct_workers.join("peak_analyzer.py");
+        std::fs::write(&worker_direct, b"# peak").unwrap();
+        assert_eq!(
+            resolve_resource_file_with(&["workers", "peak_analyzer.py"], Some(&res_direct), None),
+            worker_direct
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

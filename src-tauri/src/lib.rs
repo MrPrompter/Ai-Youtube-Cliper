@@ -34,9 +34,9 @@ use core::library::{
     update_session_thumbnail, validate_session_id, write_session_custom_clips, SourceIdentity,
 };
 use core::whisper_worker::{
-    probe_gpu_status, probe_whisper_status, resolve_crash_log_path, resolve_project_root,
-    resolve_session_cache_dir, GpuInfo, GpuVendor, SpeakerBrainRunner, WhisperProbeResult,
-    WhisperWorkerRunner, WorkerStreamEvent,
+    init_runtime_paths, is_installed_app_dir, probe_gpu_status, probe_whisper_status,
+    resolve_crash_log_path, resolve_data_dir, resolve_session_cache_dir, GpuInfo, GpuVendor,
+    SpeakerBrainRunner, WhisperProbeResult, WhisperWorkerRunner, WorkerStreamEvent,
 };
 
 /// Paste your GitHub repository ("owner/repo" or "https://github.com/owner/repo")
@@ -72,7 +72,7 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
-        let fallback_lib = resolve_project_root().join("data").join("library");
+        let fallback_lib = resolve_data_dir().join("library");
         Self {
             cancel_token: Mutex::new(None),
             current_run_id: AtomicU64::new(0),
@@ -315,7 +315,7 @@ fn get_library_root(state: &State<'_, AppState>) -> PathBuf {
         .library_dir
         .lock()
         .map(|g| g.clone())
-        .unwrap_or_else(|_| resolve_project_root().join("data").join("library"))
+        .unwrap_or_else(|_| resolve_data_dir().join("library"))
 }
 
 #[tauri::command]
@@ -2403,10 +2403,13 @@ fn try_writable_library_dir(candidate: &PathBuf) -> bool {
     }
 }
 
-fn resolve_library_dir(app_data_dir: Option<PathBuf>) -> PathBuf {
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_parent) = exe_path.parent() {
-            let portable_lib = exe_parent.join("library");
+fn resolve_library_dir_with(
+    exe_parent: Option<&std::path::Path>,
+    app_data_dir: Option<&std::path::Path>,
+) -> PathBuf {
+    if let Some(parent) = exe_parent {
+        if !is_installed_app_dir(Some(parent)) {
+            let portable_lib = parent.join("library");
             if try_writable_library_dir(&portable_lib) {
                 return portable_lib;
             }
@@ -2415,9 +2418,16 @@ fn resolve_library_dir(app_data_dir: Option<PathBuf>) -> PathBuf {
 
     let fallback = app_data_dir
         .map(|d| d.join("library"))
-        .unwrap_or_else(|| resolve_project_root().join("data").join("library"));
+        .unwrap_or_else(|| resolve_data_dir().join("library"));
     let _ = std::fs::create_dir_all(&fallback);
     fallback
+}
+
+fn resolve_library_dir(app_data_dir: Option<PathBuf>) -> PathBuf {
+    let exe_parent = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    resolve_library_dir_with(exe_parent.as_deref(), app_data_dir.as_deref())
 }
 
 #[tauri::command]
@@ -2645,6 +2655,8 @@ pub fn run() {
                 let _ = window.maximize();
             }
             let app_data = app.path().app_data_dir().ok();
+            let resource_dir = app.path().resource_dir().ok();
+            init_runtime_paths(app_data.clone(), resource_dir);
             let bin_dir = init_bin_dir(app_data.clone());
             let lib_dir = resolve_library_dir(app_data);
             AppLogger::info_keyed(
@@ -2732,6 +2744,11 @@ mod lib_tests {
         let writable = tmp.join("library");
         assert!(try_writable_library_dir(&writable));
         assert!(writable.exists());
+
+        let pf_dir = std::path::PathBuf::from(r"C:\Program Files\AI YouTube Cliper");
+        let resolved_lib = resolve_library_dir_with(Some(&pf_dir), Some(&tmp));
+        assert_eq!(resolved_lib, tmp.join("library"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
