@@ -1,44 +1,70 @@
+<div align="center">
+
 # AI YouTube Cliper
 
-A local-first, GPU-accelerated **Tauri v2 + Rust + React + Python** desktop studio for downloading or opening long-form videos and audio (YouTube VODs, livestreams, local recordings), generating streaming transcripts (**English** and **Hindi / Hinglish**), separating streamer microphone commentary from in-game NPCs/cutscenes, scoring highlight moments, auditioning and trimming clips without duration caps, and exporting GPU-rendered clips (`16:9`, `9:16`, `9:16 with Cam`, and `1:1`).
+**Local-first, GPU-accelerated desktop studio for turning YouTube VODs, livestreams, and local recordings into ready-to-post clips on Windows.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D4.svg)](#prerequisites)
+[![GPU: NVENC / AMF / CUDA](https://img.shields.io/badge/GPU-NVENC%20%2F%20AMF%20%2F%20CUDA-76B900.svg)](#prerequisites)
+[![Local-First](https://img.shields.io/badge/Privacy-Local--First-10B981.svg)](#why-local-first)
+
+</div>
+
+Built with **Tauri v2 + Rust + React + Python**, **AI YouTube Cliper** ingests YouTube streams/VODs and local audio or video files, generates streaming **English** and **Hindi / Hinglish** transcripts, isolates streamer microphone commentary from in-game NPCs and cutscenes, scores highlight moments, lets you trim clips without duration caps, and exports GPU-encoded videos (`16:9`, `9:16`, `9:16 with Cam` with custom webcam crop, and `1:1`).
 
 Designed from the ground up to stay within **<= 7 GB VRAM** and bounded host RAM by running GPU stages sequentially and unloading models cleanly between stages.
 
 ---
 
-## Screenshots
+## Preview
 
 ![AI YouTube Cliper — Start Tab](assets/screenshots/start.png)
 
+*Start tab: ingest YouTube URLs or local audio/video, pick your Whisper model and transcription language, and monitor live progress.*
+
 ---
 
-## Key Features
+## Why Local-First?
+
+| Feature | AI YouTube Cliper (Local) | Typical Cloud Clippers |
+| :--- | :--- | :--- |
+| **Price** | Free & open source ([MIT](LICENSE)) | Monthly subscriptions or minute caps |
+| **Privacy / Data** | 100% local on your Windows PC | Media uploaded to third-party servers |
+| **Watermarks** | None | Often applied on free or starter tiers |
+| **Webcam Crop** | Free-form 4-corner/4-edge crop & split-canvas (`9:16 with Cam`) | Fixed templates or limited framing |
+| **Hindi / Hinglish** | Devanagari `initial_prompt` + Roman transliteration | Often English-only or prone to translation drift |
+| **GPU Acceleration** | Local CUDA/DirectML Whisper + `h264_nvenc` / `h264_amf` export | Shared cloud queues |
+
+---
+
+## Key Capabilities
 
 ### 1. Streaming Transcription & Bilingual Hindi / Hinglish Support
 - **Sequential Whisper GPU Pipeline** (`workers/transcribe_worker.py`): Streams word- and segment-level timestamps in real time via `faster-whisper` (`CTranslate2`) across `large-v3-turbo` (default, ~6 GB VRAM), `large-v3` (~7 GB VRAM), and `small` (~2 GB VRAM), with fallbacks for `whisper-cli`, `optimum.onnxruntime`, and PyTorch Whisper.
 - **English & Hindi / Hinglish Modes**: Uses a Devanagari `initial_prompt` in `Hindi / Hinglish` mode to prevent English translation drift alongside a fast Devanagari-to-Roman transliterator for clean Hinglish clip titles.
 - **Cancellable Execution**: Stop active downloads, acoustic analysis, or transcription at any time with immediate process-tree termination and GPU memory cleanup.
 
-### 2. Acoustic Peak Detection & Streamer Voiceprint Brain
+### 2. Streamer Voice Isolation & Acoustic Peak Detection
 - **Chunked Acoustic Peak Analysis** (`workers/peak_analyzer.py`, `src-tauri/src/core/audio_dsp.rs`): Computes stereo mid/side energy and speech-band FFT features on CUDA/ROCm, DirectML, or CPU within a strict **<= 512 MB RAM** ceiling.
 - **Lightweight Voiceprint Brain** (`workers/speaker_brain.py`): Runs after Whisper unloads (**< 0.4 GB VRAM**, no Hugging Face token required) using a ~25 MB WeSpeaker ResNet34 ONNX model (`wespeaker_en_voxceleb_resnet34_LM.onnx`) combined with stereo Mono-Center L/R correlation. Persists channel voiceprints in `library/voiceprints/<channel_id>.json` to filter out in-game NPC dialogue and cutscenes.
 
-### 3. Highlight Scoring, Unlimited Trimming & GPU Clip Export
+### 3. Highlight Scoring, Unlimited Trimming & GPU Export
 - **Quality-Gated Highlight Scorer** (`src-tauri/src/core/clip_scorer.rs`): Combines transcript hooks/arcs with acoustic spikes; `Find More Clips` enforces quality thresholds and transitions smoothly to `Custom Clips` when top candidates are exhausted.
-- **Non-Destructive Clip Trimming** (`src/components/ClipCard.tsx`): No 60-second limit on `Start Trim` or `End Trim` sliders—controls span the full `[0, totalDuration]` media bounds with `-5s`/`+5s` nudges and `+30s` / `+1m` / `+2m` quick-extend buttons.
+- **Non-Destructive Unlimited Trimming** (`src/components/ClipCard.tsx`): No 60-second cap on `Start Trim` or `End Trim` sliders—controls span the full `[0, totalDuration]` media bounds with `-5s`/`+5s` nudges and `+30s` / `+1m` / `+2m` quick-extend buttons.
 - **GPU-Only Hardware Export** (`src-tauri/src/core/clip_exporter.rs`, `src/components/WebcamCropModal.tsx`): Semaphore-bounded parallel FFmpeg hardware encoding (`h264_nvenc` / `h264_amf`) in `16:9`, `9:16`, `9:16 with Cam`, and `1:1`. Includes a free-form 4-corner/4-edge webcam crop selector with split-canvas height control (`yuv420p`, even dimensions, zero stretching).
 
-### 4. Local Media Server, Portable Library & Automatic Tool Setup
+### 4. Portable Library, Local Media Server & Auto Tool Setup
 - **Local HTTP Byte-Range Server** (`src-tauri/src/media_server.rs`): Serves cached audio (`/audio`) with seeking support and cached YouTube thumbnails (`/thumb?id=...`).
 - **Portable Session Library** (`src-tauri/src/core/library.rs`): Saves sessions under `library/<session_folder>/` (`meta.json`, `transcript.json`, `clips.json`, `custom_clips.json`, `thumbnail.jpg`, `audio.*`) so duplicate URLs or files reload instantly.
 - **Silent Automatic External Tool Setup** (`src-tauri/src/core/bin_manager.rs`): Checks `<install_dir>/bin/` (falling back to `app_data_dir()/bin/` if needed) and `PATH` for `ffmpeg.exe`, `ffprobe.exe`, `yt-dlp.exe`, and `aria2c.exe`. Missing tools are downloaded automatically on launch with atomic `.part` verification and injected into child process `PATH`.
-- **Dual Themes & Navigation Layouts**: Switch between **Vibe Mode** (aurora glass) and **Dark Mode** (`#09090B`), and between **Top Bar** and fixed **Left Corner List** layouts, styled with self-hosted `Inter` (`public/fonts/Inter.ttf`).
+- **Dual Themes & Layouts**: Switch between **Vibe Mode** (aurora glass) and **Dark Mode** (`#09090B`), and between **Top Bar** and fixed **Left Corner List** layouts, styled with self-hosted `Inter` (`public/fonts/Inter.ttf`).
 
 ---
 
-## Navigation & Shortcuts
+## Tabs & Shortcuts
 
-| Tab | Shortcut | Description |
+| Tab | Shortcut | Purpose |
 | :--- | :--- | :--- |
 | **Start** | `Ctrl+1` | URL / drag-and-drop / file ingestion (`+` Upload Audio or Video), model & language selector, live progress telemetry. |
 | **Clips** | `Ctrl+2` | Carousel of auto-scored clips with selection, review badges, `Find More Clips`, language `Reprocess Audio`, trimming, and `Clip It` export. |
@@ -47,10 +73,10 @@ Designed from the ground up to stay within **<= 7 GB VRAM** and bounded host RAM
 | **Storage** | `Ctrl+5` | Disk usage breakdown, `Reveal Folder`, cached YouTube thumbnails, and session `Load` / `Unload` / `Delete`. |
 | **Settings** | `Ctrl+6` | Theme & layout toggles, thumbnail toggle, `Update App` (`MrPrompter/Ai-Youtube-Cliper` releases + `yt-dlp`), `Verify Engine`, `Copy Diagnostics`, live CMD log feed, and detected issues. |
 
-Additional global shortcuts (when not typing in an input):
-- `Q` / `E`: Switch to previous / next tab
-- `Space`: Play / pause loaded audio
-- `Left` / `Right`: Navigate clips in carousel views
+Global shortcuts (when not typing in an input):
+- `Q` / `E` — Switch to previous / next tab
+- `Space` — Play / pause loaded audio
+- `Left` / `Right` — Navigate clips in carousel views
 
 ---
 
