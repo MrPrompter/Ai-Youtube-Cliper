@@ -1,6 +1,6 @@
 <div align="center">
 
-# AI YouTube Cliper
+# <img src="public/logo.png" width="40" align="absmiddle" alt="AI YouTube Cliper" /> AI YouTube Cliper
 
 **Local-first, GPU-accelerated desktop studio for turning YouTube VODs, livestreams, and local recordings into ready-to-post clips on Windows.**
 
