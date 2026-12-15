@@ -1,0 +1,239 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/Inter.ttf") format("truetype");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark;
+  --studio-bg: #07070b;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  color: #f5f5fa;
+}
+
+code,
+pre,
+kbd,
+samp,
+.font-mono {
+  font-family: "Inter", system-ui, -apple-system, sans-serif !important;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@layer utilities {
+  .studio-aurora-bg {
+    background:
+      radial-gradient(62% 52% at 18% 8%, rgba(99, 102, 241, 0.16) 0%, rgba(99, 102, 241, 0) 70%),
+      radial-gradient(54% 48% at 84% 26%, rgba(236, 72, 153, 0.13) 0%, rgba(236, 72, 153, 0) 72%),
+      radial-gradient(58% 46% at 46% 96%, rgba(6, 182, 212, 0.12) 0%, rgba(6, 182, 212, 0) 70%),
+      #07070b;
+  }
+
+  .glass-capsule {
+    background: rgba(16, 16, 26, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+  }
+
+  .glass-panel {
+    background: rgba(15, 15, 22, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+  }
+
+  .studio-gradient-text {
+    background: linear-gradient(125deg, #f5f5fa 0%, #c7d2fe 45%, #fbcfe8 75%, #a5f3fc 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .studio-accent-pill {
+    background: linear-gradient(135deg, #6366f1 0%, #ec4899 58%, #06b6d4 100%);
+  }
+
+  :root[data-theme="dark"] {
+    --studio-bg: #09090b;
+  }
+
+  :root[data-theme="dark"] .studio-aurora-bg {
+    background: #09090b;
+  }
+
+  :root[data-theme="dark"] .glass-panel,
+  :root[data-theme="dark"] .glass-capsule {
+    background: #111114;
+    border-color: rgba(255, 255, 255, 0.09);
+  }
+
+  :root[data-theme="dark"] .studio-gradient-text {
+    background: none;
+    -webkit-background-clip: border-box;
+    background-clip: border-box;
+    color: #f5f5fa;
+  }
+
+  :root[data-theme="dark"] .studio-accent-pill {
+    background: #ffffff !important;
+    color: #09090b !important;
+    box-shadow: none !important;
+  }
+
+  :root[data-theme="dark"] .studio-accent-pill *,
+  :root[data-theme="dark"] .studio-accent-pill svg {
+    color: #09090b !important;
+  }
+
+  :root[data-theme="dark"] .text-cyan-100,
+  :root[data-theme="dark"] .text-cyan-200,
+  :root[data-theme="dark"] .text-cyan-300,
+  :root[data-theme="dark"] .text-cyan-400,
+  :root[data-theme="dark"] .text-indigo-200,
+  :root[data-theme="dark"] .text-indigo-300,
+  :root[data-theme="dark"] .text-pink-200,
+  :root[data-theme="dark"] .text-pink-300,
+  :root[data-theme="dark"] .text-pink-400,
+  :root[data-theme="dark"] .text-fuchsia-200,
+  :root[data-theme="dark"] .text-fuchsia-300 {
+    color: #e4e4e7 !important;
+  }
+
+  :root[data-theme="dark"] .bg-cyan-400\/10,
+  :root[data-theme="dark"] .bg-cyan-400\/15,
+  :root[data-theme="dark"] .bg-cyan-400\/20,
+  :root[data-theme="dark"] .bg-indigo-500\/10,
+  :root[data-theme="dark"] .bg-indigo-500\/15,
+  :root[data-theme="dark"] .bg-pink-500\/10,
+  :root[data-theme="dark"] .bg-fuchsia-500\/10 {
+    background-color: rgba(255, 255, 255, 0.06) !important;
+  }
+
+  :root[data-theme="dark"] .border-cyan-400\/20,
+  :root[data-theme="dark"] .border-cyan-400\/25,
+  :root[data-theme="dark"] .border-cyan-400\/30,
+  :root[data-theme="dark"] .border-cyan-400\/35,
+  :root[data-theme="dark"] .border-cyan-400\/40,
+  :root[data-theme="dark"] .border-cyan-400\/60,
+  :root[data-theme="dark"] .border-indigo-400\/20,
+  :root[data-theme="dark"] .border-indigo-400\/30,
+  :root[data-theme="dark"] .border-pink-400\/30,
+  :root[data-theme="dark"] .border-fuchsia-400\/30 {
+    border-color: rgba(255, 255, 255, 0.14) !important;
+  }
+
+  :root[data-theme="dark"] .shadow-omnibar,
+  :root[data-theme="dark"] .shadow-omnibar-focus,
+  :root[data-theme="dark"] .shadow-glass {
+    box-shadow: 0 12px 36px -14px rgba(0, 0, 0, 0.75) !important;
+  }
+
+  .mono-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 4px;
+    border-radius: 9999px;
+    outline: none;
+    cursor: pointer;
+  }
+
+  .mono-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 13px;
+    height: 13px;
+    border-radius: 9999px;
+    background: #ffffff;
+    border: 1.5px solid #0a0a0f;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+    cursor: pointer;
+  }
+
+  .mono-slider::-moz-range-thumb {
+    width: 13px;
+    height: 13px;
+    border-radius: 9999px;
+    background: #ffffff;
+    border: 1.5px solid #0a0a0f;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+    cursor: pointer;
+  }
+
+  .mono-slider-lg {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 10px;
+    border-radius: 9999px;
+    outline: none;
+    cursor: pointer;
+  }
+
+  .mono-slider-lg::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 17px;
+    height: 17px;
+    border-radius: 9999px;
+    background: #ffffff;
+    border: 1.5px solid #0a0a0f;
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.7);
+    cursor: pointer;
+    transition: transform 0.15s ease;
+  }
+
+  .mono-slider-lg:hover::-webkit-slider-thumb {
+    transform: scale(1.16);
+  }
+
+  .mono-slider-lg::-moz-range-thumb {
+    width: 17px;
+    height: 17px;
+    border-radius: 9999px;
+    background: #ffffff;
+    border: 1.5px solid #0a0a0f;
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.7);
+    cursor: pointer;
+    transition: transform 0.15s ease;
+  }
+
+  .mono-slider-lg:hover::-moz-range-thumb {
+    transform: scale(1.16);
+  }
+}
+
+/* Minimal translucent scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.24);
+}

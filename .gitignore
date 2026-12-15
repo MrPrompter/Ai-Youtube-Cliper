@@ -1,0 +1,39 @@
+# Dependencies & Build Outputs (do not commit heavy binaries/caches)
+/node_modules
+/dist
+/target
+/src-tauri/target
+/src-tauri/gen/schemas
+/workers/__pycache__
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Runtime Media, Library, Models & Portable Binaries
+/data/downloads/
+/data/library/
+/data/session_cache/
+/library/
+/clips/
+/workers/models/
+/bin/
+bin/
+*.exe
+*.dll
+*.pdb
+*.msi
+*.part
+crash.log
+*.log
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local handoff & editor/AI tooling traces
+/.gemini/
+/.antigravity/
+for gemini.txt
