@@ -1,5 +1,5 @@
-AI YouTube Cliper (yttcliper) - Third-Party Notices & Attributions
-=======================================================================
+AI YouTube Cliper - Third-Party Notices & Attributions
+=======================================================
 
 This software incorporates or relies upon the following open-source libraries,
 external CLI tools, models, and assets. Each component remains subject to its
@@ -58,6 +58,25 @@ respective license terms.
 
 5. AI Models & Fonts
 --------------------
-- WeSpeaker ResNet34 ONNX (`wespeaker_en_voxceleb_resnet34_LM.onnx`, downloaded on demand from `k2-fsa/sherpa-onnx` / `Wespeaker`) — Apache-2.0 / CC-BY-4.0 (https://github.com/k2-fsa/sherpa-onnx, https://github.com/wenet-e2e/wespeaker)
+- WeSpeaker ResNet34 ONNX (`wespeaker_en_voxceleb_resnet34_LM.onnx`):
+  * Model & Packaging Credits: Pretrained VoxCeleb ResNet34 LM speaker-embedding
+    model by WeSpeaker (`https://github.com/wenet-e2e/wespeaker`), converted and
+    packaged in ONNX format by `k2-fsa/sherpa-onnx`
+    (`https://github.com/k2-fsa/sherpa-onnx`).
+  * Upstream Source References:
+    - `https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx`
+    - `https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM`
+    - `https://github.com/wenet-e2e/wespeaker`
+  * Licenses:
+    - Pretrained model weights: Creative Commons Attribution 4.0 International
+      (CC BY 4.0) — `https://creativecommons.org/licenses/by/4.0/`
+    - Model architecture, export tooling, and sherpa-onnx packaging:
+      Apache License 2.0 — `https://www.apache.org/licenses/LICENSE-2.0`
+  * Usage & Format Note: Downloaded on demand into `workers/models/` in ONNX
+    (`.onnx`) format and executed via ONNX Runtime with the pretrained weights
+    left strictly unmodified (no retraining, fine-tuning, or weight edits).
+  * Non-Endorsement Statement: The WeSpeaker authors, `k2-fsa/sherpa-onnx`
+    maintainers, and upstream licensors do not endorse, approve, or sponsor
+    AI YouTube Cliper or any output produced with it.
 - Whisper speech recognition models (downloaded on demand via `faster-whisper` / Hugging Face Hub) — MIT (OpenAI Whisper weights / Systran CTranslate2 conversions)
 - Inter typeface (`public/fonts/Inter.ttf`) — SIL Open Font License 1.1 (https://rsms.me/inter/)

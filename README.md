@@ -1,8 +1,14 @@
-# AI YouTube Cliper (`yttcliper`)
+# AI YouTube Cliper
 
 A local-first, GPU-accelerated **Tauri v2 + Rust + React + Python** desktop studio for downloading or opening long-form videos and audio (YouTube VODs, livestreams, local recordings), generating streaming transcripts (**English** and **Hindi / Hinglish**), separating streamer microphone commentary from in-game NPCs/cutscenes, scoring highlight moments, auditioning and trimming clips without duration caps, and exporting GPU-rendered clips (`16:9`, `9:16`, `9:16 with Cam`, and `1:1`).
 
 Designed from the ground up to stay within **<= 7 GB VRAM** and bounded host RAM by running GPU stages sequentially and unloading models cleanly between stages.
+
+---
+
+## Screenshots
+
+![AI YouTube Cliper — Start Tab](assets/screenshots/start.png)
 
 ---
 
@@ -107,7 +113,8 @@ npm run tauri dev
 
 ---
 
-## License & Third-Party Notices
+## Credits & Open-Source Attributions
 
-- Licensed under the **MIT License** — see [`LICENSE`](LICENSE).
-- Third-party libraries, CLI tools, models, and fonts are listed in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
+- **License**: **AI YouTube Cliper** is licensed under the **MIT License** — see [`LICENSE`](LICENSE).
+- **WeSpeaker ResNet34 ONNX (`wespeaker_en_voxceleb_resnet34_LM.onnx`)**: Speaker embedding model created by **WeSpeaker** (`wenet-e2e/wespeaker`) and packaged in ONNX format by **`k2-fsa/sherpa-onnx`** (`https://github.com/k2-fsa/sherpa-onnx`). Pretrained weights are downloaded on demand and used unmodified under **CC BY 4.0** (`https://creativecommons.org/licenses/by/4.0/`) and **Apache-2.0** (`https://www.apache.org/licenses/LICENSE-2.0`). Upstream authors do not endorse or sponsor this project.
+- **Full Third-Party Notices**: All Rust crates, npm packages, Python libraries, external CLI tools (`FFmpeg` / `FFprobe`, `yt-dlp`, `aria2c`), Whisper models, and the `Inter` typeface are documented in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
