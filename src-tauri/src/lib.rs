@@ -41,7 +41,7 @@ use core::whisper_worker::{
 
 /// Paste your GitHub repository ("owner/repo" or "https://github.com/owner/repo")
 /// to enable one-click App Release checks alongside yt-dlp updates.
-pub const APP_UPDATE_GITHUB_REPO: &str = "MrPrompter/Ai-Youtube-Cliper";
+pub const APP_UPDATE_GITHUB_REPO: &str = "MrRuster/Ai-Youtube-Clipper";
 use logger::{AppLogger, CmdLogLinePayload, LogEntry};
 use media_server::MediaServer;
 use models::{

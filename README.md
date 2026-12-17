@@ -71,7 +71,7 @@ Designed from the ground up to stay within **<= 7 GB VRAM** and bounded host RAM
 | **Custom Clips** | `Ctrl+3` | Per-session manual clip studio (`custom_clips.json`) with timestamp parser, `.txt` import, and full `ClipCard` parity. |
 | **Transcript** | `Ctrl+4` | Interactive & plain-text transcript viewer with click-to-seek audio, inline `[Audio Peak @ ...]` markers, search, and `.txt` / `.srt` export. |
 | **Storage** | `Ctrl+5` | Disk usage breakdown, `Reveal Folder`, cached YouTube thumbnails, and session `Load` / `Unload` / `Delete`. |
-| **Settings** | `Ctrl+6` | Theme & layout toggles, thumbnail toggle, `Update App` (`MrPrompter/Ai-Youtube-Cliper` releases + `yt-dlp`), `Verify Engine`, `Copy Diagnostics`, live CMD log feed, and detected issues. |
+| **Settings** | `Ctrl+6` | Theme & layout toggles, thumbnail toggle, `Update App` (`MrRuster/Ai-Youtube-Clipper` releases + `yt-dlp`), `Verify Engine`, `Copy Diagnostics`, live CMD log feed, and detected issues. |
 
 Global shortcuts (when not typing in an input):
 - `Q` / `E` — Switch to previous / next tab
