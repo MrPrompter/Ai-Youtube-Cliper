@@ -54,7 +54,6 @@ respective license terms.
 ---------------------------------------------------------------------
 - FFmpeg & FFprobe (via BtbN/FFmpeg-Builds `win64-lgpl` builds) — LGPL v2.1+ / GPL depending on build configuration (https://ffmpeg.org, https://github.com/BtbN/FFmpeg-Builds)
 - yt-dlp — Unlicense (https://github.com/yt-dlp/yt-dlp)
-- aria2c (optional multi-connection downloader) — GPL v2+ (https://github.com/aria2/aria2)
 
 5. AI Models & Fonts
 --------------------
@@ -79,4 +78,4 @@ respective license terms.
     maintainers, and upstream licensors do not endorse, approve, or sponsor
     AI YouTube Cliper or any output produced with it.
 - Whisper speech recognition models (downloaded on demand via `faster-whisper` / Hugging Face Hub) — MIT (OpenAI Whisper weights / Systran CTranslate2 conversions)
-- Inter typeface (`public/fonts/Inter.ttf`) — SIL Open Font License 1.1 (https://rsms.me/inter/)
+- Inter typeface (`public/fonts/Inter.ttf`, `public/fonts/Inter-Regular.ttf`, `public/fonts/Inter-SemiBold.ttf`, `public/fonts/Inter-Bold.ttf`, `src-tauri/fonts/Inter-Regular.ttf`, `src-tauri/fonts/Inter-SemiBold.ttf`, `src-tauri/fonts/Inter-Bold.ttf`) — Copyright 2020 The Inter Project Authors — SIL Open Font License 1.1 (https://rsms.me/inter/)

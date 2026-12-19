@@ -1,6 +1,6 @@
 [package]
 name = "yttcliper"
-version = "0.3.0"
+version = "0.4.0"
 description = "AI YouTube Cliper - GPU-First Auto-Clip & Transcription Studio"
 authors = ["AI YouTube Cliper"]
 edition = "2024"

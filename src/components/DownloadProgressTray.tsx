@@ -104,6 +104,9 @@ export function DownloadProgressTray({
                   {item.speed && isActive && (
                     <span className="text-cyan-200">{item.speed}</span>
                   )}
+                  {item.eta && isActive && (
+                    <span className="text-zinc-400">ETA {item.eta}</span>
+                  )}
                 </div>
               </div>
 

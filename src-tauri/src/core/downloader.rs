@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::core::bin_manager::{
     apply_bin_env, ffmpeg_command, ffprobe_command, portable_ytdlp_path, python_command,
-    resolve_aria2c, resolve_ytdlp, wait_for_setup, ytdlp_command,
+    resolve_ytdlp, wait_for_setup, ytdlp_command,
 };
 use crate::logger::AppLogger;
 use crate::models::{apply_low_priority_no_window, format_file_size, CancellationToken, DownloadStatus};
@@ -29,11 +29,11 @@ pub const YTDLP_PROGRESS_ARGS: &[&str] = &[
     "--newline",
     "--progress",
     "--progress-delta",
-    "0.2",
+    "0.25",
     "--color",
     "no_color",
     "--progress-template",
-    "download:DL_PROG|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s",
+    "download:DL_PROG|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(progress._speed_str)s|%(progress._eta_str)s",
     "--progress-template",
     "postprocess:YTT_PP:%(progress.status)s",
 ];
@@ -84,8 +84,10 @@ fn build_dl_message(
     pct: f32,
     downloaded_bytes: Option<u64>,
     total_bytes: Option<u64>,
+    speed: Option<&str>,
+    eta: Option<&str>,
 ) -> String {
-    match (downloaded_bytes, total_bytes) {
+    let mut base = match (downloaded_bytes, total_bytes) {
         (Some(dl), Some(tot)) if tot > 0 => {
             format!(
                 "Downloading {:.1}% ({} / {})",
@@ -99,7 +101,16 @@ fn build_dl_message(
         }
         _ if pct > 0.0 => format!("Downloading {:.1}%...", pct),
         _ => "Downloading...".to_string(),
+    };
+    if let Some(spd) = speed.filter(|s| !s.trim().is_empty()) {
+        base.push_str(" • ");
+        base.push_str(spd.trim());
     }
+    if let Some(e) = eta.filter(|s| !s.trim().is_empty()) {
+        base.push_str(" • ETA ");
+        base.push_str(e.trim());
+    }
+    base
 }
 
 fn format_cmd_for_log(cmd: &Command) -> String {
@@ -162,14 +173,23 @@ pub fn parse_ytdlp_progress_line(
                 0.0
             };
 
-            let message = build_dl_message(progress, downloaded_bytes, total_bytes);
+            let speed = parts.get(6).and_then(|s| parse_optional_na_str(s));
+            let eta = parts.get(7).and_then(|s| parse_optional_na_str(s));
+
+            let message = build_dl_message(
+                progress,
+                downloaded_bytes,
+                total_bytes,
+                speed.as_deref(),
+                eta.as_deref(),
+            );
             return Some(YtdlpProgressUpdate {
                 status: DownloadStatus::Downloading,
                 progress,
                 downloaded_bytes,
                 total_bytes,
-                speed: None,
-                eta: None,
+                speed,
+                eta,
                 message,
             });
         }
@@ -197,6 +217,7 @@ pub fn parse_ytdlp_progress_line(
         let mut speed: Option<String> = None;
 
         let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let mut eta: Option<String> = None;
         for (idx, tok) in tokens.iter().enumerate() {
             if pct.is_none() && tok.ends_with('%') {
                 if let Ok(v) = tok.trim_end_matches('%').parse::<f32>() {
@@ -206,123 +227,28 @@ pub fn parse_ytdlp_progress_line(
                 if let Some(s) = tokens.get(idx + 1) {
                     speed = parse_optional_na_str(s);
                 }
+            } else if *tok == "ETA" {
+                if let Some(e) = tokens.get(idx + 1) {
+                    eta = parse_optional_na_str(e);
+                }
             }
         }
 
         if let Some(p) = pct {
+            let message = build_dl_message(p, None, None, speed.as_deref(), eta.as_deref());
             return Some(YtdlpProgressUpdate {
                 status: DownloadStatus::Downloading,
                 progress: p,
                 downloaded_bytes: None,
                 total_bytes: None,
                 speed,
-                eta: None,
-                message: format!("Downloading {:.1}%...", p),
+                eta,
+                message,
             });
         }
     }
 
     None
-}
-
-fn parse_human_size_to_bytes(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    let (num_part, mult) = if let Some(v) = s.strip_suffix("GiB").or_else(|| s.strip_suffix("GB")) {
-        (v, 1024.0 * 1024.0 * 1024.0)
-    } else if let Some(v) = s.strip_suffix("MiB").or_else(|| s.strip_suffix("MB")) {
-        (v, 1024.0 * 1024.0)
-    } else if let Some(v) = s.strip_suffix("KiB").or_else(|| s.strip_suffix("KB")) {
-        (v, 1024.0)
-    } else if let Some(v) = s.strip_suffix('B') {
-        (v, 1.0)
-    } else {
-        return None;
-    };
-    let val = num_part.trim().parse::<f64>().ok()?;
-    if !val.is_finite() || val < 0.0 {
-        return None;
-    }
-    Some((val * mult) as u64)
-}
-
-/// Parses `aria2c` console progress lines:
-/// `[#2089b0 45MiB/120MiB(37%) CN:16 DL:42MiB ETA:1s]` or `(#2089b0 45.2MiB/120.5MiB (37%) CN:16 DL:42.3MiB)`.
-pub fn parse_aria2c_progress_line(raw_line: &str) -> Option<YtdlpProgressUpdate> {
-    let clean = strip_ansi(raw_line);
-    let line = clean.trim();
-    if !(line.starts_with("[#") || line.starts_with("(#")) || !line.contains("CN:") {
-        return None;
-    }
-
-    let inner = line
-        .trim_start_matches(&['[', '('][..])
-        .trim_end_matches(&[']', ')'][..]);
-
-    let mut downloaded_bytes: Option<u64> = None;
-    let mut total_bytes: Option<u64> = None;
-    let mut parsed_pct: Option<f32> = None;
-    let mut speed: Option<String> = None;
-
-    for token in inner.split_whitespace() {
-        if token.contains('/') && downloaded_bytes.is_none() {
-            // e.g. "45MiB/120MiB(37%)" or "45MiB/120MiB"
-            let (before_pct, pct_paren) = match token.split_once('(') {
-                Some((left, right)) => (left, Some(right.trim_end_matches(')'))),
-                None => (token, None),
-            };
-            if let Some((dl_str, tot_str)) = before_pct.split_once('/') {
-                downloaded_bytes = parse_human_size_to_bytes(dl_str);
-                total_bytes = parse_human_size_to_bytes(tot_str);
-            }
-            if let Some(p_str) = pct_paren {
-                if let Some(num) = p_str.strip_suffix('%') {
-                    if let Ok(v) = num.trim().parse::<f32>() {
-                        parsed_pct = Some(v.clamp(0.0, 100.0));
-                    }
-                }
-            }
-        } else if parsed_pct.is_none() && token.contains('%') {
-            let trimmed = token.trim_matches(&['(', ')'][..]);
-            if let Some(num) = trimmed.strip_suffix('%') {
-                if let Ok(v) = num.trim().parse::<f32>() {
-                    parsed_pct = Some(v.clamp(0.0, 100.0));
-                }
-            }
-        } else if let Some(dl_spd) = token.strip_prefix("DL:") {
-            let clean_spd = dl_spd.trim();
-            if !clean_spd.is_empty() && clean_spd != "0B" {
-                speed = Some(format!("{}/s", clean_spd));
-            }
-        }
-    }
-
-    let progress = if let Some(p) = parsed_pct {
-        p
-    } else if let (Some(dl), Some(tot)) = (downloaded_bytes, total_bytes) {
-        if tot > 0 {
-            ((dl as f64 / tot as f64) * 100.0).clamp(0.0, 100.0) as f32
-        } else {
-            0.0
-        }
-    } else {
-        return None;
-    };
-
-    let message = build_dl_message(progress, downloaded_bytes, total_bytes);
-    Some(YtdlpProgressUpdate {
-        status: DownloadStatus::Downloading,
-        progress,
-        downloaded_bytes,
-        total_bytes,
-        speed,
-        eta: None,
-        message,
-    })
-}
-
-/// Detects `aria2c` in portable `<bin_dir>` first, then on system `PATH`.
-pub fn find_aria2c_binary() -> Option<PathBuf> {
-    resolve_aria2c()
 }
 
 fn parse_hms_to_secs(hms: &str) -> Option<f64> {
@@ -508,15 +434,15 @@ where
             read_stream_chunks(pipe, |line| {
                 collected.push_str(line);
                 collected.push('\n');
-                if let Some(mut update) = parse_ytdlp_progress_line(line, &pp_label_out)
-                    .or_else(|| parse_aria2c_progress_line(line))
-                {
+                if let Some(mut update) = parse_ytdlp_progress_line(line, &pp_label_out) {
                     if matches!(update.status, DownloadStatus::Downloading) {
                         update.progress = monotonic_clamp(&max_out, update.progress);
                         update.message = build_dl_message(
                             update.progress,
                             update.downloaded_bytes,
                             update.total_bytes,
+                            update.speed.as_deref(),
+                            update.eta.as_deref(),
                         );
                         if should_log_dl_milestone(&bucket_out, update.progress) {
                             AppLogger::emit_cmd_line("YT-DLP", "stdout", &update.message);
@@ -543,11 +469,16 @@ where
             read_stream_chunks(pipe, |line| {
                 collected.push_str(line);
                 collected.push('\n');
-                if let Some(mut update) = parse_ytdlp_progress_line(line, &pp_label_err)
-                    .or_else(|| parse_aria2c_progress_line(line))
-                {
+                if let Some(mut update) = parse_ytdlp_progress_line(line, &pp_label_err) {
                     if matches!(update.status, DownloadStatus::Downloading) {
                         update.progress = monotonic_clamp(&max_err, update.progress);
+                        update.message = build_dl_message(
+                            update.progress,
+                            update.downloaded_bytes,
+                            update.total_bytes,
+                            update.speed.as_deref(),
+                            update.eta.as_deref(),
+                        );
                         if should_log_dl_milestone(&bucket_err, update.progress) {
                             AppLogger::emit_cmd_line("YT-DLP", "stderr", &update.message);
                         }
@@ -1215,9 +1146,9 @@ sys.exit(1)
 
         Self::clean_session_cache(session_cache_dir);
         AppLogger::info("Cleared previous session audio cache.");
-        progress_cb(0.0, "Fetching media metadata...".to_string());
+        progress_cb(0.0, "Fetching media info & starting download...".to_string());
         download_cb(
-            "Fetching media info...".to_string(),
+            "Downloading Audio...".to_string(),
             YtdlpProgressUpdate {
                 status: DownloadStatus::Starting,
                 progress: 0.0,
@@ -1225,24 +1156,82 @@ sys.exit(1)
                 total_bytes: None,
                 speed: None,
                 eta: None,
-                message: "Fetching media metadata...".to_string(),
+                message: "Connecting to media source...".to_string(),
             },
         );
 
-        let (mut meta_cmd, _) = ytdlp_command();
-        meta_cmd.args([
-            "--dump-json",
-            "--no-warnings",
-            "--no-playlist",
-            url_or_path.trim(),
-        ]);
+        let output_template = session_cache_dir.join("audio.%(ext)s");
+        let info_json_path = session_cache_dir.join("audio.info.json");
+        let target_url = url_or_path.trim().to_string();
 
-        let meta_output = match Self::run_cancellable(
-            meta_cmd,
-            cancel_token,
-            "Failed to execute yt-dlp metadata command",
-            "YT-DLP",
-        ) {
+        // Single-pass yt-dlp native download with --write-info-json so we avoid a slow double extraction.
+        // Native yt-dlp with --http-chunk-size 10M avoids YouTube throttling & 403 errors triggered by
+        // small 1 MB splits and aggressive multi-connection aria2c scraping.
+        let build_audio_cmd = |use_chunk_size: bool| -> Command {
+            let (mut cmd, _) = ytdlp_command();
+            cmd.args(YTDLP_PROGRESS_ARGS);
+            cmd.args([
+                "-f", "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+                "--no-playlist",
+                "--no-warnings",
+                "--write-info-json",
+                "--concurrent-fragments", "8",
+                "--retries", "5",
+                "--fragment-retries", "5",
+                "--file-access-retries", "3",
+                "--retry-sleep", "http:exp=1:5",
+            ]);
+            if use_chunk_size {
+                cmd.args(["--http-chunk-size", "10M"]);
+            }
+            cmd.arg("-o").arg(&output_template).arg(&target_url);
+            cmd
+        };
+
+        let run_audio_download = |use_chunk_size: bool| -> Result<Output, String> {
+            let dl_cmd = build_audio_cmd(use_chunk_size);
+            let live_title = Arc::new(std::sync::Mutex::new(String::from("Livestream Audio")));
+            let info_loaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let info_path_cb = info_json_path.clone();
+            let dl_cb_stream = Arc::clone(&download_cb);
+            let prog_cb_stream = Arc::clone(&progress_cb);
+
+            run_ytdlp_streaming(
+                dl_cmd,
+                Some(cancel_token),
+                "Failed to run yt-dlp native audio download",
+                "Finalizing native audio...",
+                0.0,
+                move |update| {
+                    if !info_loaded.load(Ordering::Relaxed) && info_path_cb.exists() {
+                        if let Ok(raw) = std::fs::read_to_string(&info_path_cb) {
+                            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                                if let Some(t) = val["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    if let Ok(mut guard) = live_title.lock() {
+                                        *guard = t.to_string();
+                                    }
+                                    info_loaded.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    let current_title = live_title
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| "Livestream Audio".to_string());
+                    let stage_pct = if matches!(update.status, DownloadStatus::Processing) {
+                        100.0
+                    } else {
+                        update.progress.clamp(0.0, 100.0)
+                    };
+                    prog_cb_stream(stage_pct, update.message.clone());
+                    dl_cb_stream(current_title, update);
+                },
+            )
+        };
+
+        AppLogger::info("Downloading native audio with yt-dlp (--http-chunk-size 10M, single-pass metadata).");
+        let mut dl_output = match run_audio_download(true) {
             Ok(out) => out,
             Err(e) => {
                 emit_failure("Media Download", &e);
@@ -1250,120 +1239,65 @@ sys.exit(1)
             }
         };
 
-        if !meta_output.status.success() {
-            let err = format!(
-                "yt-dlp failed to fetch video info: {}",
-                String::from_utf8_lossy(&meta_output.stderr)
-            );
-            emit_failure("Media Download", &err);
-            return Err(err);
-        }
-
-        let meta_json_str = String::from_utf8_lossy(&meta_output.stdout);
-        let meta_val: Value = match serde_json::from_str(&meta_json_str) {
-            Ok(v) => v,
-            Err(e) => {
-                let err = format!("Failed to parse video metadata JSON: {}", e);
-                emit_failure("Media Download", &err);
-                return Err(err);
+        if !dl_output.status.success() && !cancel_token.is_cancelled() {
+            let stderr_first = String::from_utf8_lossy(&dl_output.stderr);
+            let lower = stderr_first.to_ascii_lowercase();
+            if lower.contains("403") || lower.contains("http error") || lower.contains("unable to download") {
+                AppLogger::warn("Primary chunked yt-dlp download failed; retrying with default native HTTP transfer...");
+                progress_cb(0.0, "Retrying audio download...".to_string());
+                match run_audio_download(false) {
+                    Ok(out) => dl_output = out,
+                    Err(e) => {
+                        emit_failure("Media Download", &e);
+                        return Err(e);
+                    }
+                }
             }
-        };
-
-        let title = meta_val["title"].as_str().unwrap_or("Livestream Audio").to_string();
-        let channel = meta_val["uploader"]
-            .as_str()
-            .or(meta_val["channel"].as_str())
-            .unwrap_or("Unknown Channel")
-            .to_string();
-        let channel_id = meta_val["channel_id"]
-            .as_str()
-            .or_else(|| meta_val["uploader_id"].as_str())
-            .map(sanitize_channel_id)
-            .filter(|s| !s.is_empty());
-        let thumbnail_url = meta_val["thumbnail"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| s.starts_with("http"))
-            .map(|s| s.to_string());
-        let duration = meta_val["duration"].as_f64().unwrap_or(0.0);
-
-        progress_cb(0.0, format!("Downloading native audio for: {}...", title));
-        download_cb(
-            title.clone(),
-            YtdlpProgressUpdate {
-                status: DownloadStatus::Downloading,
-                progress: 0.0,
-                downloaded_bytes: None,
-                total_bytes: None,
-                speed: None,
-                eta: None,
-                message: "Starting native audio download...".to_string(),
-            },
-        );
-
-        let output_template = session_cache_dir.join("audio.%(ext)s");
-        let aria2c_bin = find_aria2c_binary();
-
-        let (mut dl_cmd, _) = ytdlp_command();
-        dl_cmd.args(YTDLP_PROGRESS_ARGS);
-        dl_cmd.args([
-            "-f", "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
-            "--no-playlist",
-            "--no-warnings",
-            "--concurrent-fragments", "8",
-            "--http-chunk-size", "10M",
-            "--retries", "3",
-            "--fragment-retries", "3",
-            "--no-part",
-        ]);
-        if let Some(ref aria_path) = aria2c_bin {
-            AppLogger::info("aria2c detected: downloading native audio with 16 parallel connections.");
-            dl_cmd.arg("--downloader").arg(aria_path).args([
-                "--downloader-args",
-                "aria2c:-x 16 -s 16 -k 1M --file-allocation=none --summary-interval=1 --console-log-level=notice",
-            ]);
-        } else {
-            AppLogger::info_keyed(
-                "aria2c_missing",
-                "aria2c not found on PATH; using native yt-dlp downloader (install aria2c for 16-connection speeds).",
-            );
         }
-        dl_cmd.arg("-o").arg(&output_template).arg(url_or_path.trim());
-
-        let title_for_cb = title.clone();
-        let dl_cb_stream = Arc::clone(&download_cb);
-        let prog_cb_stream = Arc::clone(&progress_cb);
-        let dl_output = match run_ytdlp_streaming(
-            dl_cmd,
-            Some(cancel_token),
-            "Failed to run yt-dlp native audio download",
-            "Finalizing native audio...",
-            duration,
-            move |update| {
-                let stage_pct = if matches!(update.status, DownloadStatus::Processing) {
-                    100.0
-                } else {
-                    update.progress.clamp(0.0, 100.0)
-                };
-                prog_cb_stream(stage_pct, update.message.clone());
-                dl_cb_stream(title_for_cb.clone(), update);
-            },
-        ) {
-            Ok(out) => out,
-            Err(e) => {
-                emit_failure(&title, &e);
-                return Err(e);
-            }
-        };
 
         if !dl_output.status.success() {
             let err = format!(
                 "yt-dlp native audio download failed: {}",
                 String::from_utf8_lossy(&dl_output.stderr)
             );
-            emit_failure(&title, &err);
+            emit_failure("Media Download", &err);
             return Err(err);
         }
+
+        let meta_val: Option<Value> = std::fs::read_to_string(&info_json_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let _ = std::fs::remove_file(&info_json_path);
+
+        let title = meta_val
+            .as_ref()
+            .and_then(|v| v["title"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Livestream Audio")
+            .to_string();
+        let channel = meta_val
+            .as_ref()
+            .and_then(|v| v["uploader"].as_str().or(v["channel"].as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown Channel")
+            .to_string();
+        let channel_id = meta_val
+            .as_ref()
+            .and_then(|v| v["channel_id"].as_str().or_else(|| v["uploader_id"].as_str()))
+            .map(sanitize_channel_id)
+            .filter(|s| !s.is_empty());
+        let thumbnail_url = meta_val
+            .as_ref()
+            .and_then(|v| v["thumbnail"].as_str())
+            .map(str::trim)
+            .filter(|s| s.starts_with("http"))
+            .map(|s| s.to_string());
+        let duration = meta_val
+            .as_ref()
+            .and_then(|v| v["duration"].as_f64())
+            .unwrap_or(0.0);
 
         let preferred_exts = ["m4a", "webm", "opus", "mp3", "ogg", "aac", "wav", "flac"];
         let mut resolved_audio: Option<PathBuf> = preferred_exts
@@ -1442,12 +1376,25 @@ mod tests {
 
     #[test]
     fn test_parse_dl_prog_template_line() {
-        let line = "\x1b[0;32mDL_PROG| 45.2%|5242880|11598400|NA|NA|NA\x1b[0m";
+        let line = "\x1b[0;32mDL_PROG| 45.2%|5242880|11598400|NA|NA|NA|  18.42MiB/s|00:01\x1b[0m";
         let upd = parse_ytdlp_progress_line(line, "Finalizing...").expect("should parse");
         assert_eq!(upd.status, DownloadStatus::Downloading);
         assert!((upd.progress - 45.2).abs() < 0.01);
         assert_eq!(upd.downloaded_bytes, Some(5242880));
         assert_eq!(upd.total_bytes, Some(11598400));
+        assert_eq!(upd.speed.as_deref(), Some("18.42MiB/s"));
+        assert_eq!(upd.eta.as_deref(), Some("00:01"));
+        assert!(upd.message.contains("18.42MiB/s"));
+        assert!(upd.message.contains("ETA 00:01"));
+    }
+
+    #[test]
+    fn test_parse_dl_prog_legacy_six_fields() {
+        let line = "DL_PROG| 45.2%|5242880|11598400|NA|NA|NA";
+        let upd = parse_ytdlp_progress_line(line, "Finalizing...").expect("should parse");
+        assert_eq!(upd.status, DownloadStatus::Downloading);
+        assert!((upd.progress - 45.2).abs() < 0.01);
+        assert_eq!(upd.speed, None);
         assert_eq!(upd.eta, None);
     }
 
@@ -1478,7 +1425,8 @@ mod tests {
         let upd = parse_ytdlp_progress_line(dl, "Finalizing...").expect("should parse");
         assert_eq!(upd.status, DownloadStatus::Downloading);
         assert!((upd.progress - 72.4).abs() < 0.01);
-        assert_eq!(upd.eta, None);
+        assert_eq!(upd.speed.as_deref(), Some("3.10MiB/s"));
+        assert_eq!(upd.eta.as_deref(), Some("00:02"));
 
         let pp = "[Merger] Merging formats";
         let pp_upd = parse_ytdlp_progress_line(pp, "Finalizing...").expect("should parse");
@@ -1494,25 +1442,6 @@ mod tests {
         assert!((upd.progress - 50.0).abs() < 0.1);
         assert_eq!(upd.downloaded_bytes, Some(2048 * 1024));
         assert_eq!(upd.speed.as_deref(), Some("2.0x"));
-    }
-
-    #[test]
-    fn test_parse_aria2c_progress_lines() {
-        let bracketed = "[#2089b0 45MiB/120MiB(37%) CN:16 DL:42MiB ETA:1s]";
-        let upd = parse_aria2c_progress_line(bracketed).expect("should parse bracketed aria2c");
-        assert_eq!(upd.status, DownloadStatus::Downloading);
-        assert!((upd.progress - 37.0).abs() < 0.01);
-        assert_eq!(upd.downloaded_bytes, Some(45 * 1024 * 1024));
-        assert_eq!(upd.total_bytes, Some(120 * 1024 * 1024));
-        assert_eq!(upd.speed.as_deref(), Some("42MiB/s"));
-        assert_eq!(upd.eta, None);
-
-        let parens = "(#1abc23 512.0KiB/2.0MiB (25%) CN:16 DL:12.5MiB)";
-        let upd2 = parse_aria2c_progress_line(parens).expect("should parse parens aria2c");
-        assert!((upd2.progress - 25.0).abs() < 0.01);
-        assert_eq!(upd2.downloaded_bytes, Some(512 * 1024));
-        assert_eq!(upd2.total_bytes, Some(2 * 1024 * 1024));
-        assert_eq!(upd2.speed.as_deref(), Some("12.5MiB/s"));
     }
 
     #[test]

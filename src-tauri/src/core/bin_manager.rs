@@ -22,9 +22,7 @@ const BTBN_FFMPEG_RELEASES_API: &str =
     "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest";
 const YTDLP_DIRECT_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-const ARIA2_RELEASES_API: &str =
-    "https://api.github.com/repos/aria2/aria2/releases/latest";
-const SETUP_USER_AGENT: &str = "AIYouTubeCliper/0.3.0";
+const SETUP_USER_AGENT: &str = "AIYouTubeCliper/0.4.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ToolsSetupProgressPayload {
@@ -78,14 +76,6 @@ pub fn ytdlp_exe_name() -> &'static str {
         "yt-dlp.exe"
     } else {
         "yt-dlp"
-    }
-}
-
-pub fn aria2c_exe_name() -> &'static str {
-    if cfg!(windows) {
-        "aria2c.exe"
-    } else {
-        "aria2c"
     }
 }
 
@@ -186,12 +176,6 @@ pub fn resolve_ytdlp() -> Option<PathBuf> {
     let dir = bin_dir();
     let path_env = std::env::var_os("PATH");
     resolve_tool_in(&dir, path_env.as_deref(), ytdlp_exe_name())
-}
-
-pub fn resolve_aria2c() -> Option<PathBuf> {
-    let dir = bin_dir();
-    let path_env = std::env::var_os("PATH");
-    resolve_tool_in(&dir, path_env.as_deref(), aria2c_exe_name())
 }
 
 /// Returns `<bin_dir>/yt-dlp.exe` if the portable standalone binary is installed in `bin/`.
@@ -487,8 +471,8 @@ fn mark_finished(app: Option<&AppHandle>, emit: bool) {
     coord.cvar.notify_all();
 }
 
-/// Checks if any of `ffmpeg`, `ffprobe`, `yt-dlp`, or `aria2c` are missing from `<bin_dir>` and `PATH`.
-/// If all 4 are present, does nothing (zero UI noise, zero network calls).
+/// Checks if any of `ffmpeg`, `ffprobe`, or `yt-dlp` are missing from `<bin_dir>` and `PATH`.
+/// If all 3 are present, does nothing (zero UI noise, zero network calls).
 /// Otherwise spawns a non-blocking background installer thread.
 pub fn start_background_tool_setup(app: AppHandle) {
     {
@@ -505,20 +489,14 @@ pub fn start_background_tool_setup(app: AppHandle) {
         let missing_ffmpeg = resolve_ffmpeg().is_none();
         let missing_ffprobe = resolve_ffprobe().is_none();
         let missing_ytdlp = resolve_ytdlp().is_none();
-        let missing_aria2c = resolve_aria2c().is_none();
         let need_python_env = !has_usable_python_env();
 
-        if !missing_ffmpeg
-            && !missing_ffprobe
-            && !missing_ytdlp
-            && !missing_aria2c
-            && !need_python_env
-        {
+        if !missing_ffmpeg && !missing_ffprobe && !missing_ytdlp && !need_python_env {
             mark_finished(None, false);
             return;
         }
 
-        if missing_ffmpeg || missing_ffprobe || missing_ytdlp || missing_aria2c {
+        if missing_ffmpeg || missing_ffprobe || missing_ytdlp {
             if !try_writable_dir(&dir) {
                 AppLogger::warn(format!(
                     "Tool setup skipped: portable bin directory is not writable ({})",
@@ -536,9 +514,6 @@ pub fn start_background_tool_setup(app: AppHandle) {
                 }
                 if missing_ytdlp {
                     missing_labels.push("yt-dlp.exe");
-                }
-                if missing_aria2c {
-                    missing_labels.push("aria2c.exe");
                 }
 
                 AppLogger::info(format!(
@@ -574,13 +549,6 @@ pub fn start_background_tool_setup(app: AppHandle) {
                 if missing_ytdlp {
                     if let Err(err) = install_ytdlp(&agent, &app, &dir) {
                         AppLogger::warn(format!("Auto-setup for yt-dlp failed: {}", err));
-                    }
-                }
-
-                // 3. aria2c.exe
-                if missing_aria2c {
-                    if let Err(err) = install_aria2c(&agent, &app, &dir) {
-                        AppLogger::warn(format!("Auto-setup for aria2c failed: {}", err));
                     }
                 }
             }
@@ -856,26 +824,6 @@ pub fn select_btbn_ffmpeg_asset(assets: &[Value]) -> Option<(String, String)> {
             if fallback.is_none() {
                 fallback = Some((name.to_string(), url.to_string()));
             }
-        }
-    }
-    fallback
-}
-
-/// Selects the aria2 `win-64bit-build1.zip` release asset.
-pub fn select_aria2_asset(assets: &[Value]) -> Option<(String, String)> {
-    let mut fallback: Option<(String, String)> = None;
-    for asset in assets {
-        let name = asset["name"].as_str()?.trim();
-        let lower = name.to_ascii_lowercase();
-        let url = asset["browser_download_url"].as_str()?.trim();
-        if url.is_empty() {
-            continue;
-        }
-        if lower.ends_with("win-64bit-build1.zip") {
-            return Some((name.to_string(), url.to_string()));
-        }
-        if fallback.is_none() && lower.contains("win-64bit") && lower.ends_with(".zip") {
-            fallback = Some((name.to_string(), url.to_string()));
         }
     }
     fallback
@@ -1261,90 +1209,6 @@ fn install_ytdlp(agent: &ureq::Agent, app: &AppHandle, dir: &Path) -> Result<(),
     res
 }
 
-fn install_aria2c(agent: &ureq::Agent, app: &AppHandle, dir: &Path) -> Result<(), String> {
-    let mut last_at = Instant::now();
-    let mut last_pct = -1.0f32;
-    emit_throttled_progress(
-        app,
-        "aria2c",
-        0.0,
-        "Fetching aria2c release...",
-        &mut last_at,
-        &mut last_pct,
-        true,
-    );
-
-    let assets = fetch_github_release_assets(agent, ARIA2_RELEASES_API)?;
-    let (asset_name, download_url) = select_aria2_asset(&assets)
-        .ok_or_else(|| "No win-64bit-build1.zip asset found in aria2/aria2".to_string())?;
-
-    AppLogger::info(format!("Downloading aria2c bundle: {}", asset_name));
-
-    let zip_part = dir.join("aria2-bundle.zip.part");
-    let aria_part = dir.join(format!("{}.part", aria2c_exe_name()));
-    let final_path = dir.join(aria2c_exe_name());
-
-    let res = (|| -> Result<(), String> {
-        download_to_part(agent, &download_url, &zip_part, |dl, total| {
-            let pct = total
-                .map(|t| (dl as f64 / t as f64) as f32 * 90.0)
-                .unwrap_or(0.0);
-            emit_throttled_progress(
-                app,
-                "aria2c",
-                pct,
-                "Downloading aria2c...",
-                &mut last_at,
-                &mut last_pct,
-                false,
-            );
-        })?;
-
-        emit_throttled_progress(
-            app,
-            "aria2c",
-            93.0,
-            "Extracting aria2c...",
-            &mut last_at,
-            &mut last_pct,
-            true,
-        );
-
-        extract_matching_binaries_from_zip(&zip_part, &[("aria2c.exe", aria_part.clone())])?;
-
-        emit_throttled_progress(
-            app,
-            "aria2c",
-            96.0,
-            "Verifying aria2c...",
-            &mut last_at,
-            &mut last_pct,
-            true,
-        );
-
-        let ver = verify_binary_version(&aria_part, "--version")?;
-        promote_part_to_final(&aria_part, &final_path)?;
-        AppLogger::info(format!("Installed portable aria2c.exe ({})", ver));
-
-        emit_throttled_progress(
-            app,
-            "aria2c",
-            100.0,
-            "aria2c ready",
-            &mut last_at,
-            &mut last_pct,
-            true,
-        );
-        Ok(())
-    })();
-
-    let _ = std::fs::remove_file(&zip_part);
-    if res.is_err() {
-        let _ = std::fs::remove_file(&aria_part);
-    }
-    res
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1373,23 +1237,6 @@ mod tests {
         let (name, url) = select_btbn_ffmpeg_asset(&assets).expect("should select lgpl zip");
         assert_eq!(name, "ffmpeg-master-latest-win64-lgpl.zip");
         assert_eq!(url, "https://example.com/master-lgpl.zip");
-    }
-
-    #[test]
-    fn test_select_aria2_asset_prefers_win64_build1() {
-        let assets = vec![
-            json!({
-                "name": "aria2-1.37.0-win-32bit-build1.zip",
-                "browser_download_url": "https://example.com/32.zip"
-            }),
-            json!({
-                "name": "aria2-1.37.0-win-64bit-build1.zip",
-                "browser_download_url": "https://example.com/64.zip"
-            }),
-        ];
-        let (name, url) = select_aria2_asset(&assets).expect("should select win64 aria2");
-        assert_eq!(name, "aria2-1.37.0-win-64bit-build1.zip");
-        assert_eq!(url, "https://example.com/64.zip");
     }
 
     #[test]
