@@ -909,6 +909,7 @@ mod tests {
             aspect_ratio: None,
             webcam_position: None,
             webcam_crop: None,
+            burn_captions: None,
         };
         write_session_custom_clips(&root, &meta.id, &[custom_sample]).unwrap();
         assert!(root.join(&meta.id).join("custom_clips.json").exists());

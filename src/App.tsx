@@ -24,19 +24,27 @@ import { DownloadProgressTray } from "./components/DownloadProgressTray";
 import { ToastContainer } from "./components/ToastContainer";
 import { WebcamCropModal } from "./components/WebcamCropModal";
 import {
+  CaptionPreviewModal,
+  type CaptionModalPending,
+} from "./components/CaptionPreviewModal";
+import {
   buildFullTranscriptText,
   buildMergedTranscript,
   buildYouTubeTimestampUrl,
+  convertSegmentsToHinglish,
   formatTranscriptLineText,
+  normalizeLanguageMode,
   type AppSettings,
   type AppTheme,
   type AppUpdateReport,
   type AttachCustomMediaResponse,
   type AudioPeak,
+  type CaptionStyleConfig,
   type ClipAspectRatio,
   type ClipCandidate,
   type ClipFramePreview,
   type CmdLogLine,
+  type CustomCaptionCue,
   type DownloadProgressPayload,
   type EnvironmentProbe,
   type FindMoreClipsResponse,
@@ -60,7 +68,6 @@ import {
   type WhisperModelId,
 } from "./types";
 
-const VIEW_ORDER: NavView[] = ["input", "clips", "custom", "transcript", "storage", "logs"];
 const THEME_STORAGE_KEY = "ai_youtube_cliper_theme_v1";
 const NAV_LAYOUT_STORAGE_KEY = "ai_youtube_cliper_nav_layout_v1";
 const LOAD_THUMBNAILS_STORAGE_KEY = "ai_youtube_cliper_load_thumbnails_v1";
@@ -141,6 +148,7 @@ export function App() {
   // Results
   const [videoTitle, setVideoTitle] = useState("");
   const [detectedLanguage, setDetectedLanguage] = useState<string | null>(null);
+  const [transcriptLanguage, setTranscriptLanguage] = useState<string | null>(null);
   const [audioStreamUrl, setAudioStreamUrl] = useState<string | null>(null);
   const [peaks, setPeaks] = useState<AudioPeak[]>([]);
   const [segments, setSegments] = useState<Segment[]>([]);
@@ -154,10 +162,12 @@ export function App() {
     endSec: number;
     webcamPosition: WebcamPosition;
     initialCrop?: WebcamCropRect;
+    burnCaptions: boolean;
   } | null>(null);
   const [camModalLoading, setCamModalLoading] = useState(false);
   const [camModalError, setCamModalError] = useState<string | null>(null);
   const [camModalFrame, setCamModalFrame] = useState<ClipFramePreview | null>(null);
+  const [captionModalPending, setCaptionModalPending] = useState<CaptionModalPending | null>(null);
   const [findingMoreClips, setFindingMoreClips] = useState(false);
   const [clipsExhausted, setClipsExhausted] = useState(false);
   const [reviewedClipIds, setReviewedClipIds] = useState<Set<string>>(() => new Set());
@@ -441,6 +451,7 @@ export function App() {
         aspect_ratio,
         webcam_position,
         webcam_crop,
+        burn_captions,
         ...candidate
       } = item;
       nextClips.push(candidate);
@@ -449,7 +460,8 @@ export function App() {
         end_delta != null ||
         aspect_ratio != null ||
         webcam_position != null ||
-        webcam_crop != null
+        webcam_crop != null ||
+        burn_captions != null
       ) {
         nextEdits[candidate.id] = {
           startDelta: start_delta ?? 0,
@@ -457,6 +469,7 @@ export function App() {
           aspectRatio: aspect_ratio ?? "9:16",
           webcamPosition: webcam_position ?? "bottom_left",
           webcamCrop: webcam_crop ?? undefined,
+          burnCaptions: burn_captions ?? false,
         };
       }
     }
@@ -484,6 +497,7 @@ export function App() {
           aspect_ratio: e?.aspectRatio ?? null,
           webcam_position: e?.webcamPosition ?? null,
           webcam_crop: e?.webcamCrop ?? null,
+          burn_captions: e?.burnCaptions ?? null,
         };
       });
       void invoke("save_session_custom_clips", {
@@ -619,6 +633,7 @@ export function App() {
         }
         case "whisper_info": {
           setDetectedLanguage(p.detected_language);
+          setTranscriptLanguage((cur) => p.detected_language ?? cur);
           if (p.total_duration > 0) setTotalAudioSec(p.total_duration);
           break;
         }
@@ -663,6 +678,7 @@ export function App() {
           }
           flushPipelineBuffer();
           setDetectedLanguage(p.detected_language);
+          setTranscriptLanguage((cur) => p.detected_language ?? cur);
           setSegments(deduped);
           break;
         }
@@ -1118,9 +1134,16 @@ export function App() {
     return peaks;
   }, [isProcessing, peaks, currentAudioSec]);
 
+  const displaySegments = useMemo(() => {
+    if (selectedLanguage === "hinglish") {
+      return convertSegmentsToHinglish(segments);
+    }
+    return segments;
+  }, [segments, selectedLanguage]);
+
   const liveLines = useMemo(
-    () => buildMergedTranscript(segments, visiblePeaks),
-    [segments, visiblePeaks]
+    () => buildMergedTranscript(displaySegments, visiblePeaks),
+    [displaySegments, visiblePeaks]
   );
 
   const copyText = useCallback(
@@ -1192,6 +1215,7 @@ export function App() {
     setTotalAudioSec(localMedia?.duration ?? 0);
     setProgressPct(0);
     setDetectedLanguage(null);
+    setTranscriptLanguage(selectedLanguage);
     setPeaks([]);
     setSegments([]);
     setClips([]);
@@ -1233,9 +1257,13 @@ export function App() {
         setVideoTitle(loaded.meta.title);
         setTotalAudioSec(loaded.meta.total_duration);
         setDetectedLanguage(loaded.detected_language);
-        if (loaded.meta.selected_language === "hi" || loaded.meta.selected_language === "en") {
-          setSelectedLanguage(loaded.meta.selected_language);
+        const normLang =
+          normalizeLanguageMode(loaded.meta.selected_language) ??
+          normalizeLanguageMode(loaded.detected_language);
+        if (normLang) {
+          setSelectedLanguage(normLang);
         }
+        setTranscriptLanguage(loaded.meta.selected_language ?? loaded.detected_language);
         setSegments(loaded.segments);
         setPeaks(loaded.peaks);
         setClips(loaded.clips);
@@ -1331,6 +1359,7 @@ export function App() {
     setCurrentAudioSec(0);
     setProgressPct(0);
     setDetectedLanguage(null);
+    setTranscriptLanguage(selectedLanguage);
     setSegments([]);
     setClips([]);
     setClipsExhausted(false);
@@ -1370,9 +1399,13 @@ export function App() {
         setVideoTitle(loaded.meta.title);
         setTotalAudioSec(loaded.meta.total_duration);
         setDetectedLanguage(loaded.detected_language);
-        if (loaded.meta.selected_language === "hi" || loaded.meta.selected_language === "en") {
-          setSelectedLanguage(loaded.meta.selected_language);
+        const normLang =
+          normalizeLanguageMode(loaded.meta.selected_language) ??
+          normalizeLanguageMode(loaded.detected_language);
+        if (normLang) {
+          setSelectedLanguage(normLang);
         }
+        setTranscriptLanguage(loaded.meta.selected_language ?? loaded.detected_language);
         setSegments(loaded.segments);
         setPeaks(loaded.peaks);
         setClips(loaded.clips);
@@ -1549,9 +1582,13 @@ export function App() {
           setVideoTitle(loaded.meta.title);
           setTotalAudioSec(loaded.meta.total_duration);
           setDetectedLanguage(loaded.detected_language);
-          if (loaded.meta.selected_language === "hi" || loaded.meta.selected_language === "en") {
-            setSelectedLanguage(loaded.meta.selected_language);
+          const normLang =
+            normalizeLanguageMode(loaded.meta.selected_language) ??
+            normalizeLanguageMode(loaded.detected_language);
+          if (normLang) {
+            setSelectedLanguage(normLang);
           }
+          setTranscriptLanguage(loaded.meta.selected_language ?? loaded.detected_language);
           setSegments(loaded.segments);
           setPeaks(loaded.peaks);
           setClips(loaded.clips);
@@ -1582,6 +1619,7 @@ export function App() {
           setClips([]);
           hydrateCustomClipsFromSession([]);
           setDetectedLanguage(null);
+          setTranscriptLanguage(null);
           pushToast(
             "Media Attached for Custom Clips",
             "success",
@@ -1624,6 +1662,7 @@ export function App() {
       setUrlInput("");
       setVideoTitle("");
       setDetectedLanguage(null);
+      setTranscriptLanguage(null);
       setTotalAudioSec(0);
       setSegments([]);
       setPeaks([]);
@@ -1662,6 +1701,7 @@ export function App() {
           setLocalMedia(null);
           setVideoTitle("");
           setDetectedLanguage(null);
+          setTranscriptLanguage(null);
           setTotalAudioSec(0);
           setSegments([]);
           setPeaks([]);
@@ -1698,18 +1738,19 @@ export function App() {
   }, [pushToast]);
 
   const handleCopyFullTranscript = useCallback(() => {
-    const full = buildFullTranscriptText(segments, visiblePeaks, includeTimestamps, includePeaks);
+    const full = buildFullTranscriptText(displaySegments, visiblePeaks, includeTimestamps, includePeaks);
     void copyText(full, "Copied full transcript to clipboard!");
-  }, [segments, visiblePeaks, includeTimestamps, includePeaks, copyText]);
+  }, [displaySegments, visiblePeaks, includeTimestamps, includePeaks, copyText]);
 
   const handleSaveTxt = useCallback(async () => {
     try {
       const saved = await invoke<string | null>("save_transcript_txt", {
-        segments,
+        segments: displaySegments,
         peaks: visiblePeaks,
         includeSegmentTimestamps: includeTimestamps,
         includePeaks,
         defaultTitle: videoTitle || localMedia?.file_name || "transcript",
+        language: selectedLanguage,
       });
       if (saved) {
         pushToast("Saved .TXT Transcript", "success", saved);
@@ -1718,13 +1759,14 @@ export function App() {
     } catch (err) {
       pushToast("Save Failed", "error", String(err));
     }
-  }, [segments, visiblePeaks, includeTimestamps, includePeaks, videoTitle, localMedia, pushToast, refreshLogs]);
+  }, [displaySegments, visiblePeaks, includeTimestamps, includePeaks, videoTitle, localMedia, selectedLanguage, pushToast, refreshLogs]);
 
   const handleSaveSrt = useCallback(async () => {
     try {
       const saved = await invoke<string | null>("save_transcript_srt", {
-        segments,
+        segments: displaySegments,
         defaultTitle: videoTitle || localMedia?.file_name || "transcript",
+        language: selectedLanguage,
       });
       if (saved) {
         pushToast("Saved .SRT Subtitles", "success", saved);
@@ -1733,7 +1775,7 @@ export function App() {
     } catch (err) {
       pushToast("Save SRT Failed", "error", String(err));
     }
-  }, [segments, videoTitle, localMedia, pushToast, refreshLogs]);
+  }, [displaySegments, videoTitle, localMedia, selectedLanguage, pushToast, refreshLogs]);
 
   const handleOpenYouTube = useCallback(
     async (startSec: number) => {
@@ -1761,7 +1803,10 @@ export function App() {
       endSec: number,
       aspectRatio: ClipAspectRatio,
       webcamPosition: WebcamPosition,
-      webcamCrop?: WebcamCropRect
+      webcamCrop: WebcamCropRect | undefined,
+      burnCaptions: boolean,
+      customCaptions?: CustomCaptionCue[],
+      captionStyle?: CaptionStyleConfig
     ) => {
       setExportingClipIds((prev) => {
         const next = new Set(prev);
@@ -1775,6 +1820,12 @@ export function App() {
           aspectRatio,
           webcamPosition,
           webcamCrop: webcamCrop ?? null,
+          burnCaptions,
+          customCaptions:
+            burnCaptions && customCaptions
+              ? customCaptions.map((c) => ({ start: c.start, end: c.end, text: c.text }))
+              : null,
+          captionStyle: burnCaptions && captionStyle ? captionStyle : null,
           title: clip.title,
         });
         if (saved) {
@@ -1806,7 +1857,8 @@ export function App() {
       endSec: number,
       aspectRatio: ClipAspectRatio,
       webcamPosition: WebcamPosition,
-      webcamCrop?: WebcamCropRect
+      webcamCrop: WebcamCropRect | undefined,
+      burnCaptions: boolean
     ) => {
       if (aspectRatio === "9:16+cam") {
         setCamModalPending({
@@ -1815,6 +1867,7 @@ export function App() {
           endSec,
           webcamPosition,
           initialCrop: webcamCrop,
+          burnCaptions,
         });
         setCamModalFrame(null);
         setCamModalError(null);
@@ -1832,15 +1885,37 @@ export function App() {
         return;
       }
 
-      void startClipExport(clip, startSec, endSec, aspectRatio, webcamPosition);
+      if (burnCaptions) {
+        safePauseAudio();
+        setCaptionModalPending({
+          clip,
+          startSec,
+          endSec,
+          aspectRatio,
+          webcamPosition,
+          webcamCrop,
+        });
+        return;
+      }
+
+      void startClipExport(
+        clip,
+        startSec,
+        endSec,
+        aspectRatio,
+        webcamPosition,
+        undefined,
+        false
+      );
     },
-    [startClipExport]
+    [safePauseAudio, startClipExport]
   );
 
   const handleConfirmWebcamCrop = useCallback(
     (crop: WebcamCropRect) => {
       if (!camModalPending) return;
       const pending = camModalPending;
+      const preloadedFrame = camModalFrame;
       setCamModalPending(null);
       setCamModalFrame(null);
       setCamModalError(null);
@@ -1857,16 +1932,31 @@ export function App() {
           : prev
       );
 
+      if (pending.burnCaptions) {
+        safePauseAudio();
+        setCaptionModalPending({
+          clip: pending.clip,
+          startSec: pending.startSec,
+          endSec: pending.endSec,
+          aspectRatio: "9:16+cam",
+          webcamPosition: pending.webcamPosition,
+          webcamCrop: crop,
+          preloadedFrame,
+        });
+        return;
+      }
+
       void startClipExport(
         pending.clip,
         pending.startSec,
         pending.endSec,
         "9:16+cam",
         pending.webcamPosition,
-        crop
+        crop,
+        false
       );
     },
-    [camModalPending, startClipExport]
+    [camModalPending, camModalFrame, safePauseAudio, startClipExport]
   );
 
   const handleCopyDiagnostics = async () => {
@@ -1914,7 +2004,7 @@ export function App() {
     }
   };
 
-  // Global keyboard shortcuts (Ctrl+1..4, Q/E, Space)
+  // Global keyboard shortcut (Space for audio play/pause)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -1923,28 +2013,9 @@ export function App() {
         target?.tagName === "TEXTAREA" ||
         target?.isContentEditable;
 
-      if ((e.ctrlKey || e.metaKey) && ["1", "2", "3", "4", "5", "6"].includes(e.key)) {
-        e.preventDefault();
-        const idx = Number(e.key) - 1;
-        if (VIEW_ORDER[idx]) setActiveView(VIEW_ORDER[idx]);
-        return;
-      }
+      if (isTyping || captionModalPending !== null || camModalPending !== null) return;
 
-      if (isTyping) return;
-
-      if (e.key === "q" || e.key === "Q") {
-        e.preventDefault();
-        setActiveView((cur) => {
-          const i = VIEW_ORDER.indexOf(cur);
-          return VIEW_ORDER[(i - 1 + VIEW_ORDER.length) % VIEW_ORDER.length];
-        });
-      } else if (e.key === "e" || e.key === "E") {
-        e.preventDefault();
-        setActiveView((cur) => {
-          const i = VIEW_ORDER.indexOf(cur);
-          return VIEW_ORDER[(i + 1) % VIEW_ORDER.length];
-        });
-      } else if (e.code === "Space" && audioStreamUrl) {
+      if (e.code === "Space" && audioStreamUrl) {
         e.preventDefault();
         void handleToggleSpacebarPlay();
       }
@@ -1952,7 +2023,7 @@ export function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [audioStreamUrl, handleToggleSpacebarPlay]);
+  }, [audioStreamUrl, handleToggleSpacebarPlay, captionModalPending, camModalPending]);
 
   const showTelemetry = isProcessing || completedElapsedSecs !== null || pipelineError !== null;
   const mediaDisplayTitle = videoTitle || localMedia?.file_name || "";
@@ -2279,9 +2350,9 @@ export function App() {
 
         {activeView === "transcript" && (
           <TranscriptView
-            segments={segments}
+            segments={displaySegments}
             visiblePeaks={visiblePeaks}
-            detectedLanguage={detectedLanguage}
+            detectedLanguage={transcriptLanguage ?? detectedLanguage}
             navLayout={navLayout}
             isProcessing={isProcessing}
             hasAudioLoaded={Boolean(audioStreamUrl)}
@@ -2343,8 +2414,8 @@ export function App() {
               onScrubAudio={handleScrubAudio}
               onStepAudio={handleStepAudio}
               onOpenYouTube={(startSec) => void handleOpenYouTube(startSec)}
-              onExportClip={(clip, s, e, ratio, camPos, camCrop) =>
-                void handleExportClip(clip, s, e, ratio, camPos, camCrop)
+              onExportClip={(clip, s, e, ratio, camPos, camCrop, burnCaptions) =>
+                void handleExportClip(clip, s, e, ratio, camPos, camCrop, burnCaptions)
               }
             />
           </motion.div>
@@ -2373,7 +2444,7 @@ export function App() {
             activeSessionId={activeSessionId}
             navLayout={navLayout}
             customClips={customClips}
-            segments={segments}
+            segments={displaySegments}
             totalDuration={totalAudioSec}
             mediaTitle={mediaDisplayTitle}
             isProcessing={isProcessing}
@@ -2405,8 +2476,8 @@ export function App() {
             onScrubAudio={handleScrubAudio}
             onStepAudio={handleStepAudio}
             onOpenYouTube={(startSec) => void handleOpenYouTube(startSec)}
-            onExportClip={(clip, s, e, ratio, camPos, camCrop) =>
-              void handleExportClip(clip, s, e, ratio, camPos, camCrop)
+            onExportClip={(clip, s, e, ratio, camPos, camCrop, burnCaptions) =>
+              void handleExportClip(clip, s, e, ratio, camPos, camCrop, burnCaptions)
             }
             onToast={(title, variant, desc) => pushToast(title, variant, desc)}
           />
@@ -2451,6 +2522,41 @@ export function App() {
           setCamModalError(null);
         }}
         onConfirm={handleConfirmWebcamCrop}
+      />
+
+      {/* Portal Overlay: Caption Preview & Customization Studio */}
+      <CaptionPreviewModal
+        pending={captionModalPending}
+        segments={displaySegments}
+        selectedLanguage={selectedLanguage}
+        audioStreamUrl={audioStreamUrl}
+        onCancel={() => setCaptionModalPending(null)}
+        onExportWithoutCaptions={(p) => {
+          setCaptionModalPending(null);
+          void startClipExport(
+            p.clip,
+            p.startSec,
+            p.endSec,
+            p.aspectRatio,
+            p.webcamPosition,
+            p.webcamCrop,
+            false
+          );
+        }}
+        onExportWithCaptions={(p, customCaptions, captionStyle) => {
+          setCaptionModalPending(null);
+          void startClipExport(
+            p.clip,
+            p.startSec,
+            p.endSec,
+            p.aspectRatio,
+            p.webcamPosition,
+            p.webcamCrop,
+            true,
+            customCaptions,
+            captionStyle
+          );
+        }}
       />
 
       {/* Bottom-Right Overlay: Toast Notifications + Live Download Progress + Background Tool Setup Pill */}

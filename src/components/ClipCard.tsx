@@ -10,6 +10,7 @@ import {
   RotateCcw,
   RotateCw,
   Scissors,
+  Subtitles,
   Trash2,
 } from "lucide-react";
 import {
@@ -26,6 +27,7 @@ export interface ClipTrimEdit {
   aspectRatio: ClipAspectRatio;
   webcamPosition?: WebcamPosition;
   webcamCrop?: WebcamCropRect;
+  burnCaptions?: boolean;
 }
 
 const ASPECT_OPTIONS: { value: ClipAspectRatio; label: string; title?: string }[] = [
@@ -101,7 +103,8 @@ interface ClipCardProps {
     endSec: number,
     aspectRatio: ClipAspectRatio,
     webcamPosition: WebcamPosition,
-    webcamCrop?: WebcamCropRect
+    webcamCrop: WebcamCropRect | undefined,
+    burnCaptions: boolean
   ) => void;
 }
 
@@ -141,6 +144,7 @@ export function ClipCard({
   const isThisPlaying = isActiveCard && audioPlaying;
   const cardCurrentSec = isActiveCard ? audioPositionSecs : startSec;
   const isTrimmed = edit.startDelta !== 0 || edit.endDelta !== 0;
+  const burnCaptions = edit.burnCaptions ?? false;
 
   const minStartDelta = Math.round(-clip.start_sec);
   const maxStartDelta = Math.max(
@@ -523,6 +527,39 @@ export function ClipCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={burnCaptions}
+            onClick={() => onUpdateEdit(clip.id, { burnCaptions: !burnCaptions })}
+            title={
+              burnCaptions
+                ? "Burn centered captions into exported clip (ON)"
+                : "Burn centered captions into exported clip (OFF)"
+            }
+            className={`inline-flex h-9 items-center gap-2 rounded-full border px-3 text-xs font-medium transition-colors ${
+              burnCaptions
+                ? "border-cyan-400/45 bg-cyan-400/15 text-cyan-100"
+                : "border-white/[0.1] bg-black/35 text-zinc-300 hover:border-white/25 hover:text-[#F5F5FA]"
+            }`}
+          >
+            <Subtitles
+              className={`h-3.5 w-3.5 ${burnCaptions ? "text-cyan-300" : "text-zinc-400"}`}
+            />
+            <span>Caption</span>
+            <span
+              className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                burnCaptions ? "bg-cyan-400" : "bg-white/20"
+              }`}
+            >
+              <span
+                className={`inline-block h-3 w-3 transform rounded-full bg-[#07070B] transition-transform ${
+                  burnCaptions ? "translate-x-3.5" : "translate-x-0.5"
+                }`}
+              />
+            </span>
+          </button>
+
           {showYouTubeButton && (
             <button
               type="button"
@@ -545,7 +582,8 @@ export function ClipCard({
                 endSec,
                 edit.aspectRatio,
                 edit.webcamPosition ?? "bottom_left",
-                edit.webcamCrop
+                edit.webcamCrop,
+                burnCaptions
               )
             }
             className="inline-flex h-9 items-center gap-2 rounded-full studio-accent-pill px-5 text-xs font-semibold text-white shadow-[0_0_20px_-6px_rgba(236,72,153,0.7)] transition-transform hover:scale-[1.02] disabled:opacity-45 disabled:pointer-events-none"

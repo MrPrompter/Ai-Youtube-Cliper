@@ -114,6 +114,29 @@ pub struct ClipFramePreview {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomCaptionCue {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptionStyleConfig {
+    pub font_size: u32,
+    pub bold: bool,
+    pub text_color: String,
+    pub outline_color: String,
+    pub outline_width: f32,
+    pub shadow: f32,
+    pub background_box: bool,
+    pub background_color: String,
+    pub background_opacity: f32,
+    pub vertical_position: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipCandidate {
     pub id: String,
     pub title: String,
@@ -140,6 +163,8 @@ pub struct SavedCustomClip {
     pub webcam_position: Option<WebcamPosition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webcam_crop: Option<WebcamCropRect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_captions: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

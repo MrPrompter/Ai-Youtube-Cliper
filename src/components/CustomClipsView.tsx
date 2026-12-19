@@ -76,7 +76,8 @@ interface CustomClipsViewProps {
     endSec: number,
     aspectRatio: ClipAspectRatio,
     webcamPosition: WebcamPosition,
-    webcamCrop?: WebcamCropRect
+    webcamCrop: WebcamCropRect | undefined,
+    burnCaptions: boolean
   ) => void;
   onToast: (
     title: string,
@@ -161,7 +162,7 @@ export function CustomClipsView({
         target?.tagName === "TEXTAREA" ||
         target?.tagName === "SELECT" ||
         target?.isContentEditable;
-      if (isTyping) return;
+      if (isTyping || document.querySelector('[data-caption-modal="true"]')) return;
 
       if (e.key === "ArrowLeft") {
         e.preventDefault();

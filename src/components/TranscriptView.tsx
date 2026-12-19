@@ -1,9 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
   ArrowLeft,
+  Clock,
   Copy,
-  Flame,
   Loader2,
   Play,
   Save,
@@ -13,13 +13,12 @@ import {
 } from "lucide-react";
 import {
   buildFullTranscriptText,
-  buildMergedTranscript,
-  formatPeakBracket,
-  formatTranscriptLineText,
+  formatSeconds,
   type AudioPeak,
   type NavLayout,
   type Segment,
 } from "../types";
+import { matchTranscriptSegments } from "../utils/timestampSearch";
 
 interface TranscriptViewProps {
   segments: Segment[];
@@ -60,22 +59,49 @@ export function TranscriptView({
 }: TranscriptViewProps) {
   const [search, setSearch] = useState("");
   const [mode, setMode] = useState<"interactive" | "plain">("interactive");
-
-  const mergedLines = useMemo(
-    () => buildMergedTranscript(segments, visiblePeaks),
-    [segments, visiblePeaks]
-  );
+  const segmentRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const lastScrolledRef = useRef<string>("");
 
   const query = search.trim().toLowerCase();
 
+  const searchResult = useMemo(
+    () => matchTranscriptSegments(segments, search),
+    [segments, search]
+  );
+
+  const hasActiveTimestampMatch =
+    Boolean(query) &&
+    searchResult.parsed.isTimestampQuery &&
+    searchResult.bestMatchKey !== null;
+
+  useEffect(() => {
+    if (mode !== "interactive" || !query || !searchResult.bestMatchKey) {
+      if (!query) lastScrolledRef.current = "";
+      return;
+    }
+    if (!searchResult.parsed.isTimestampQuery) return;
+    const scrollToken = `${query}::${searchResult.bestMatchKey}`;
+    if (lastScrolledRef.current === scrollToken) return;
+    const el = segmentRefs.current.get(searchResult.bestMatchKey);
+    if (el) {
+      lastScrolledRef.current = scrollToken;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [mode, query, searchResult.bestMatchKey, searchResult.parsed.isTimestampQuery]);
+
   const plainText = useMemo(() => {
-    const raw = buildFullTranscriptText(segments, visiblePeaks, includeTimestamps, includePeaks);
-    if (!query) return raw;
-    return raw
-      .split("\n")
-      .filter((line) => line.toLowerCase().includes(query))
-      .join("\n");
-  }, [segments, visiblePeaks, includeTimestamps, includePeaks, query]);
+    if (!query) {
+      return buildFullTranscriptText(segments, visiblePeaks, includeTimestamps, includePeaks);
+    }
+    const matchedSegments = searchResult.matches.map((m) => m.segment);
+    const segText = buildFullTranscriptText(
+      matchedSegments,
+      includePeaks ? visiblePeaks.filter((p) => p.timestamp_formatted.toLowerCase().includes(query) || p.peak_type.toLowerCase().includes(query)) : [],
+      includeTimestamps,
+      includePeaks
+    );
+    return segText;
+  }, [segments, visiblePeaks, includeTimestamps, includePeaks, query, searchResult.matches]);
 
   if (segments.length === 0 && visiblePeaks.length === 0) {
     return (
@@ -217,7 +243,7 @@ export function TranscriptView({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Filter Hindi, English, Hinglish, or Audio Peak..."
+              placeholder="Search transcript or timestamp (e.g. 40:57)..."
               className="h-9 w-full rounded-full border border-white/[0.09] bg-black/35 pl-9 pr-9 text-xs text-[#F5F5FA] placeholder:text-zinc-400 focus:border-white/25 focus:outline-none"
             />
             {search && (
@@ -232,13 +258,21 @@ export function TranscriptView({
           </div>
 
           <div className="flex items-center gap-2">
+            {hasActiveTimestampMatch && searchResult.parsed.targetSeconds !== null && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-cyan-400/35 bg-cyan-400/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                <Clock className="h-3 w-3" />
+                <span>@ {formatSeconds(searchResult.parsed.targetSeconds)}</span>
+              </span>
+            )}
             {detectedLanguage && (
               <span className="rounded-full border border-cyan-400/30 bg-cyan-400/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-cyan-300">
                 LANG {detectedLanguage}
               </span>
             )}
             <span className="rounded-full bg-white/[0.05] px-3 py-0.5 font-mono text-[11px] text-zinc-300">
-              {segments.length} segments • {visiblePeaks.length} peaks
+              {query
+                ? `${searchResult.matches.length} / ${segments.length} segments`
+                : `${segments.length} segments`}
             </span>
           </div>
         </div>
@@ -246,110 +280,107 @@ export function TranscriptView({
 
       {/* Transcript Body */}
       {mode === "plain" ? (
-        <div className="rounded-3xl glass-panel p-5 shadow-glass">
-          <textarea
-            readOnly
-            value={plainText}
-            rows={20}
-            className="w-full resize-y rounded-2xl border border-white/[0.07] bg-black/35 p-4 text-[13.5px] leading-relaxed text-[#F5F5FA] focus:border-white/20 focus:outline-none"
-          />
+        <div className="mx-auto w-full max-w-[780px] px-6">
+          <div className="rounded-3xl glass-panel p-5 shadow-glass">
+            <textarea
+              readOnly
+              value={plainText}
+              rows={20}
+              className="w-full resize-y rounded-2xl border border-white/[0.07] bg-black/35 p-4 text-[15px] leading-[1.65] text-[#F5F5FA] focus:border-white/20 focus:outline-none"
+            />
+          </div>
         </div>
       ) : (
-        <div className="space-y-2.5">
-          {mergedLines.map((line) => {
-            const plain = formatTranscriptLineText(line, includeTimestamps, includePeaks);
-            if (!plain) return null;
-            if (query && !plain.toLowerCase().includes(query)) return null;
+        <div className="mx-auto w-full max-w-[780px] space-y-3.5 px-6">
+          {searchResult.matches.length === 0 ? (
+            <div className="rounded-3xl glass-panel px-6 py-10 text-center text-xs text-zinc-400">
+              No transcript segments matched &ldquo;{search.trim()}&rdquo;.
+            </div>
+          ) : (
+            searchResult.matches.map((match) => {
+              const seg = match.segment;
+              const segText = seg.text.trim();
+              if (!segText) return null;
+              const copyLineText = includeTimestamps ? `[${seg.start_formatted}] ${segText}` : segText;
+              const showTimeHighlight = Boolean(query) && match.isTimestampMatch;
 
-            if (line.kind === "peak") {
-              const peak = line.peak;
               return (
                 <div
-                  key={line.key}
-                  className="flex items-center justify-between gap-3 rounded-full glass-panel px-4 py-2 transition-colors hover:border-pink-400/35"
+                  key={match.key}
+                  ref={(node) => {
+                    if (node) {
+                      segmentRefs.current.set(match.key, node);
+                    } else {
+                      segmentRefs.current.delete(match.key);
+                    }
+                  }}
+                  className={`group rounded-3xl glass-panel px-5 py-4 transition-colors ${
+                    match.isBestMatch && showTimeHighlight
+                      ? "border-cyan-400/55 bg-cyan-400/[0.08] shadow-[0_0_24px_-10px_rgba(6,182,212,0.55)]"
+                      : showTimeHighlight
+                        ? "border-indigo-400/40 bg-indigo-500/[0.07]"
+                        : "hover:border-white/20 hover:bg-white/[0.04]"
+                  }`}
                 >
-                  <button
-                    type="button"
-                    onClick={() => hasAudioLoaded && onSeekAudio(peak.timestamp_sec)}
-                    disabled={!hasAudioLoaded}
-                    className="inline-flex items-center gap-2 rounded-full bg-pink-500/10 border border-pink-400/30 px-3 py-1 font-mono text-xs font-medium text-pink-200 transition-colors hover:bg-pink-500/20 disabled:opacity-60"
-                  >
-                    <Flame className="h-3.5 w-3.5 text-pink-400" />
-                    <span>{formatPeakBracket(peak)}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => onCopyLine(plain)}
-                    className="flex h-7 w-7 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-white"
-                    title="Copy peak marker"
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              );
-            }
-
-            return (
-              <div
-                key={line.key}
-                className="group rounded-3xl glass-panel px-5 py-3.5 transition-colors hover:border-white/20 hover:bg-white/[0.04]"
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex min-w-0 flex-1 items-start gap-3">
-                    {includeTimestamps && (
-                      <button
-                        type="button"
-                        onClick={() => hasAudioLoaded && onSeekAudio(line.startSec)}
-                        disabled={!hasAudioLoaded}
-                        title={
-                          hasAudioLoaded
-                            ? `Play audio from ${line.startFormatted}`
-                            : "Audio playback ready once media is loaded"
-                        }
-                        className="mt-0.5 inline-flex shrink-0 items-center gap-1.5 rounded-full border border-indigo-400/30 bg-indigo-500/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-indigo-200 transition-colors hover:border-indigo-300/60 hover:bg-indigo-500/20 disabled:opacity-60"
-                      >
-                        <Play className="h-2.5 w-2.5 fill-current" />
-                        <span>{line.startFormatted}</span>
-                      </button>
-                    )}
-
-                    <div className="min-w-0 flex-1">
-                      <p className="text-[13.5px] leading-relaxed text-[#F5F5FA]">
-                        {line.text.trim()}
-                      </p>
-
-                      {includePeaks && line.inlinePeaks.length > 0 && (
-                        <div className="mt-2 flex flex-wrap gap-1.5">
-                          {line.inlinePeaks.map((peak, idx) => (
-                            <button
-                              key={`${line.key}-p-${idx}`}
-                              type="button"
-                              onClick={() => hasAudioLoaded && onSeekAudio(peak.timestamp_sec)}
-                              disabled={!hasAudioLoaded}
-                              className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-cyan-200 transition-colors hover:bg-cyan-400/20 disabled:opacity-60"
-                            >
-                              <Flame className="h-3 w-3 text-pink-400" />
-                              <span>{formatPeakBracket(peak)}</span>
-                            </button>
-                          ))}
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="flex min-w-0 flex-1 items-start gap-4">
+                      {includeTimestamps && (
+                        <div className="w-[88px] shrink-0 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => hasAudioLoaded && onSeekAudio(seg.start)}
+                            disabled={!hasAudioLoaded}
+                            title={
+                              hasAudioLoaded
+                                ? `Play audio from ${seg.start_formatted}`
+                                : "Audio playback ready once media is loaded"
+                            }
+                            className={`inline-flex w-full items-center justify-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] font-medium tabular-nums transition-colors disabled:opacity-60 ${
+                              showTimeHighlight
+                                ? "border-cyan-400/50 bg-cyan-400/20 text-cyan-100 hover:bg-cyan-400/30"
+                                : "border-indigo-400/30 bg-indigo-500/10 text-indigo-200 hover:border-indigo-300/60 hover:bg-indigo-500/20"
+                            }`}
+                          >
+                            <Play className="h-2.5 w-2.5 shrink-0 fill-current" />
+                            <span>{seg.start_formatted}</span>
+                          </button>
                         </div>
                       )}
-                    </div>
-                  </div>
 
-                  <button
-                    type="button"
-                    onClick={() => onCopyLine(plain)}
-                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-zinc-300 opacity-75 transition-all hover:bg-white/[0.12] hover:text-white group-hover:opacity-100"
-                    title="Copy line"
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                  </button>
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        {showTimeHighlight && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1 rounded-full border border-cyan-400/40 bg-cyan-400/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                              <Clock className="h-2.5 w-2.5" />
+                              <span>
+                                {match.isBestMatch
+                                  ? match.spanTimeMatch && searchResult.parsed.targetSeconds !== null
+                                    ? `Best Match (${formatSeconds(seg.start)}–${formatSeconds(seg.end)})`
+                                    : "Best Timestamp Match"
+                                  : "Timestamp Match"}
+                              </span>
+                            </span>
+                          </div>
+                        )}
+                        <p className="text-[15.5px] leading-[1.65] text-[#F5F5FA]">
+                          {segText}
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onCopyLine(copyLineText)}
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-white/[0.08] bg-white/[0.04] text-zinc-300 opacity-75 transition-all hover:bg-white/[0.12] hover:text-white group-hover:opacity-100"
+                      title="Copy line"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })
+          )}
         </div>
       )}
     </motion.div>

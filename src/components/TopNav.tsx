@@ -30,13 +30,13 @@ interface TopNavProps extends NavCountsProps {
   navLayout: NavLayout;
 }
 
-export const NAV_TABS: { id: NavView; label: string; icon: typeof Sparkles; shortcut: string }[] = [
-  { id: "input", label: "Start", icon: Sparkles, shortcut: "1" },
-  { id: "clips", label: "Clips", icon: Clapperboard, shortcut: "2" },
-  { id: "custom", label: "Custom Clips", icon: Scissors, shortcut: "3" },
-  { id: "transcript", label: "Transcript", icon: FileText, shortcut: "4" },
-  { id: "storage", label: "Storage", icon: HardDrive, shortcut: "5" },
-  { id: "logs", label: "Settings", icon: Settings, shortcut: "6" },
+export const NAV_TABS: { id: NavView; label: string; icon: typeof Sparkles }[] = [
+  { id: "input", label: "Start", icon: Sparkles },
+  { id: "clips", label: "Clips", icon: Clapperboard },
+  { id: "custom", label: "Custom Clips", icon: Scissors },
+  { id: "transcript", label: "Transcript", icon: FileText },
+  { id: "storage", label: "Storage", icon: HardDrive },
+  { id: "logs", label: "Settings", icon: Settings },
 ];
 
 function getTabBadge(
@@ -151,7 +151,7 @@ export function TopNav({
                 key={tab.id}
                 type="button"
                 onClick={() => onSelectView(tab.id)}
-                title={`${tab.label} (Ctrl+${tab.shortcut})`}
+                title={tab.label}
                 className={`relative flex items-center gap-2 rounded-full px-5 py-2.5 text-[15px] font-medium whitespace-nowrap transition-colors ${
                   active ? "text-[#F5F5FA]" : "text-zinc-300 hover:text-[#F5F5FA]"
                 }`}
@@ -259,7 +259,7 @@ export function LeftCornerNav({
               key={tab.id}
               type="button"
               onClick={() => onSelectView(tab.id)}
-              title={`${tab.label} (Ctrl+${tab.shortcut})`}
+              title={tab.label}
               className={`relative flex w-full items-center justify-between gap-3 rounded-2xl px-4 py-3 text-[15px] font-medium transition-colors ${
                 active ? "text-[#F5F5FA]" : "text-zinc-300 hover:bg-white/[0.04] hover:text-[#F5F5FA]"
               }`}
@@ -296,11 +296,6 @@ export function LeftCornerNav({
           );
         })}
       </nav>
-
-      <div className="mt-4 flex items-center justify-between border-t border-white/[0.06] px-3 pt-3 text-[11px] font-medium tabular-nums text-zinc-400">
-        <span>Q / E to switch</span>
-        <span>Ctrl+1–6</span>
-      </div>
     </aside>
   );
 }

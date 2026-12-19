@@ -17,11 +17,17 @@ import gc
 import importlib.util
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+
+try:
+    from indic_transliteration import sanscript as _indic_sanscript
+except Exception:
+    _indic_sanscript = None
 
 CHUNK_THRESHOLD_SEC = 20 * 60.0  # 20 minutes
 CHUNK_DURATION_SEC = 15 * 60.0   # 15 minutes (900s)
@@ -216,8 +222,13 @@ def load_faster_whisper_model(WhisperModel, model_name: str, device: str, comput
 
 
 HINGLISH_INITIAL_PROMPT = (
-    "नमस्ते दोस्तों, यह लाइव स्ट्रीम है और हम हिंदी में बात कर रहे हैं। "
-    "अरे भाई देखो क्या शानदार खेल चल रहा है, सच में बहुत मज़ा आ रहा है!"
+    "Yaar yeh stream pe OBS aur GPU settings dekho, FPS aur bitrate bilkul smooth hai. "
+    "Bhai latency kitni aa rahi hai, kya scene chal raha hai?"
+)
+
+HINDI_INITIAL_PROMPT = (
+    "नमस्ते दोस्तों, यह लाइव गेमिंग स्ट्रीम है और हम हिंदी में बात कर रहे हैं। "
+    "अरे भाई देखो, ओबीएस और जीपीयू पर एफपीएस और स्ट्रीम की लेटेंसी बिल्कुल सही चल रही है!"
 )
 
 _DEVANAGARI_WORD_DICT: dict[str, str] = {
@@ -312,17 +323,73 @@ _VISARGA = "ः"
 _DEVANAGARI_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
 
 
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_TRAILING_SCHWA_RE = re.compile(r"([bcdfghjklmnpqrstvwxyz])a$")
+
+
 def _is_devanagari(ch: str) -> bool:
     return "\u0900" <= ch <= "\u097F"
 
 
+def _cleanup_itrans_to_hinglish(raw: str) -> str:
+    """Normalizes indic-transliteration ITRANS output into readable lowercase Roman Hinglish."""
+    s = raw.strip()
+    # Map common ITRANS uppercase/diacritic sequences before lowercasing
+    replacements = (
+        ("GY", "gy"),
+        ("kSh", "ksh"),
+        ("Ch", "chh"),
+        ("Sh", "sh"),
+        (".N", "n"),
+        (".n", "n"),
+        ("~N", "n"),
+        ("N^", "n"),
+        ("R^i", "ri"),
+        ("RI", "ri"),
+        ("M", "n"),
+        ("H", "h"),
+        ("A", "a"),
+        ("I", "ee"),
+        ("U", "oo"),
+        ("aa", "a"),
+        ("ii", "ee"),
+        ("uu", "oo"),
+        ("v", "v"),
+    )
+    for src, dst in replacements:
+        s = s.replace(src, dst)
+    s = s.lower()
+    # Basic Hindi schwa deletion on final consonant+a in multi-syllable words
+    if len(s) >= 4 and _TRAILING_SCHWA_RE.search(s):
+        # Preserve common words where final 'a' is pronounced (e.g. "kya", "mera", "tera", "pura", "acha")
+        if not s.endswith(("ya", "ra", "la", "na", "ta", "da", "ga", "ka", "ha", "pa", "ba", "ma", "cha", "ja", "wa", "va")):
+            s = _TRAILING_SCHWA_RE.sub(r"\1", s)
+        elif len(s) >= 5 and s.endswith(("ana", "ara", "ata", "ala", "aka", "ama")):
+            s = s[:-1]
+    return s
+
+
 def _transliterate_devanagari_word(word: str) -> str:
-    if not word or not any(_is_devanagari(c) for c in word):
+    if not word or not _DEVANAGARI_RE.search(word):
         return word
 
     direct = _DEVANAGARI_WORD_DICT.get(word)
     if direct is not None:
         return direct
+
+    if _indic_sanscript is not None:
+        try:
+            clean_in = word.replace("।", ".").replace("॥", ".").translate(_DEVANAGARI_DIGITS)
+            if not _DEVANAGARI_RE.search(clean_in):
+                return clean_in
+            itrans = _indic_sanscript.transliterate(
+                clean_in, _indic_sanscript.DEVANAGARI, _indic_sanscript.ITRANS
+            )
+            cleaned = _cleanup_itrans_to_hinglish(itrans)
+            if cleaned and not _DEVANAGARI_RE.search(cleaned):
+                return cleaned
+        except Exception:
+            pass
 
     units: list[dict] = []
     n = len(word)
@@ -456,6 +523,8 @@ def devanagari_to_hinglish(text: str) -> str:
             )
 
     result = "".join(converted)
+    if _DEVANAGARI_RE.search(result):
+        result = _DEVANAGARI_RE.sub("", result)
     while "  " in result:
         result = result.replace("  ", " ")
     return result
@@ -463,16 +532,49 @@ def devanagari_to_hinglish(text: str) -> str:
 
 def normalize_transcript_for_language(text: str, language_mode: str) -> str:
     mode = (language_mode or "en").strip().lower()
-    if mode in ("hi", "hindi", "hinglish"):
+    if mode == "hinglish":
         return devanagari_to_hinglish(text)
     return text
 
 
+def convert_saved_segments_to_hinglish(segments: list[dict]) -> list[dict]:
+    """Fallback helper to Roman-convert saved Devanagari segments without altering timestamps."""
+    out: list[dict] = []
+    for seg in segments:
+        copied = dict(seg)
+        if "text" in copied and isinstance(copied["text"], str):
+            copied["text"] = devanagari_to_hinglish(copied["text"])
+        if isinstance(copied.get("words"), list):
+            new_words = []
+            for w in copied["words"]:
+                if isinstance(w, dict):
+                    wc = dict(w)
+                    if isinstance(wc.get("word"), str):
+                        wc["word"] = devanagari_to_hinglish(wc["word"])
+                    new_words.append(wc)
+                else:
+                    new_words.append(w)
+            copied["words"] = new_words
+        out.append(copied)
+    return out
+
+
 def resolve_language_options(language_mode: str) -> tuple[str, bool, str | None]:
     mode = (language_mode or "en").strip().lower()
-    if mode in ("hi", "hindi", "hinglish"):
+    if mode == "hinglish":
         return "hi", False, HINGLISH_INITIAL_PROMPT
+    if mode in ("hi", "hindi"):
+        return "hi", False, HINDI_INITIAL_PROMPT
     return "en", False, None
+
+
+def reported_language_label(language_mode: str, detected: str | None) -> str:
+    mode = (language_mode or "en").strip().lower()
+    if mode == "hinglish":
+        return "hinglish"
+    if mode in ("hi", "hindi"):
+        return "hi"
+    return detected or "en"
 
 
 def probe_audio_duration(audio_path: str) -> float:
@@ -565,7 +667,8 @@ def run_faster_whisper(
         "message": (
             f"Engine ready ({load_elapsed}s): faster-whisper device={active_device}, "
             f"compute_type={active_compute}, batched={use_batched} "
-            f"(batch_size={batch_size if use_batched else 1}, vad=True, language={lang_code})"
+            f"(batch_size={batch_size if use_batched else 1}, vad=True, "
+            f"word_timestamps=True, language={lang_code}, mode={language_mode})"
         ),
     })
 
@@ -580,7 +683,7 @@ def run_faster_whisper(
             language=lang_code,
             task="transcribe",
             beam_size=5,
-            word_timestamps=word_timestamps,
+            word_timestamps=True,
             multilingual=use_multilingual,
             initial_prompt=initial_prompt,
             vad_filter=True,
@@ -619,7 +722,7 @@ def run_faster_whisper(
 
                 seg_id = len(segments_list) + 1
                 words_payload = []
-                if word_timestamps and getattr(segment, "words", None):
+                if getattr(segment, "words", None):
                     for w in segment.words:
                         w_raw = getattr(w, "word", "")
                         w_text = normalize_transcript_for_language(w_raw, language_mode)
@@ -702,7 +805,9 @@ def run_faster_whisper(
                         info_emitted = True
                         emit({
                             "type": "info",
-                            "detected_language": getattr(info, "language", lang_code),
+                            "detected_language": reported_language_label(
+                                language_mode, getattr(info, "language", lang_code)
+                            ),
                             "language_probability": getattr(info, "language_probability", 1.0),
                             "duration": total_duration,
                             "active_device": active_device,
@@ -712,7 +817,7 @@ def run_faster_whisper(
                     emit_transcribed_segments(segments, chunk_offset, total_duration)
                     del chunk_audio
 
-            detected_lang = lang_code
+            detected_lang = reported_language_label(language_mode, lang_code)
         else:
             emit({"type": "status", "message": "Transcribing audio..."})
             if use_batched:
@@ -732,7 +837,9 @@ def run_faster_whisper(
                 if hasattr(info, "duration") and info.duration
                 else probed_duration
             )
-            detected_lang = info.language
+            detected_lang = reported_language_label(
+                language_mode, getattr(info, "language", lang_code)
+            )
             emit({
                 "type": "info",
                 "detected_language": detected_lang,
@@ -800,10 +907,11 @@ def run_amd_torch_whisper(
             fp16=use_fp16,
             language=lang_code,
             initial_prompt=initial_prompt,
-            word_timestamps=word_timestamps,
+            condition_on_previous_text=False,
+            word_timestamps=True,
             verbose=False,
         )
-        lang = result.get("language")
+        lang = reported_language_label(language_mode, result.get("language"))
         raw_segs = result.get("segments") or []
         total_duration = float(raw_segs[-1]["end"]) if raw_segs else 0.0
         emit({
@@ -893,9 +1001,10 @@ def run_onnx_directml_whisper(
         last_ts = chunks[-1].get("timestamp") or (0.0, 0.0)
         total_duration = float(last_ts[1] or last_ts[0] or 0.0)
 
+    reported_onnx_lang = reported_language_label(language_mode, None)
     emit({
         "type": "info",
-        "detected_language": None,
+        "detected_language": reported_onnx_lang,
         "language_probability": 1.0,
         "duration": total_duration,
     })
@@ -920,7 +1029,9 @@ def run_onnx_directml_whisper(
         segments_list.append(seg_data)
         emit_segment_progress(seg_data, total_duration, start_time)
 
-    finalize_transcription(audio_path, output_path, None, total_duration, segments_list, start_time)
+    finalize_transcription(
+        audio_path, output_path, reported_onnx_lang, total_duration, segments_list, start_time
+    )
 
 
 def run_whisper_cpp_vulkan(
@@ -962,9 +1073,12 @@ def run_whisper_cpp_vulkan(
         if raw_segs:
             total_duration = float(raw_segs[-1].get("offsets", {}).get("to", 0)) / 1000.0
 
+        reported_wcpp_lang = reported_language_label(
+            language_mode, data.get("result", {}).get("language")
+        )
         emit({
             "type": "info",
-            "detected_language": data.get("result", {}).get("language"),
+            "detected_language": reported_wcpp_lang,
             "language_probability": 1.0,
             "duration": total_duration,
         })
@@ -986,7 +1100,7 @@ def run_whisper_cpp_vulkan(
         finalize_transcription(
             audio_path,
             output_path,
-            data.get("result", {}).get("language"),
+            reported_wcpp_lang,
             total_duration,
             segments_list,
             start_time,
@@ -1078,8 +1192,13 @@ def main():
     parser.add_argument("--device", default="auto", help="Device hint (auto, cuda, amd, rocm, directml, vulkan, cpu)")
     parser.add_argument("--compute_type", default="int8_float16", help="Compute type (int8_float16, float16, int8)")
     parser.add_argument("--batch_size", type=int, default=8, help="BatchedInferencePipeline batch size on GPU")
-    parser.add_argument("--language", default="en", help="Language mode (en, hi)")
-    parser.add_argument("--word_timestamps", action="store_true", help="Include per-word timestamps")
+    parser.add_argument("--language", default="en", help="Language mode (en, hinglish, hi)")
+    parser.add_argument(
+        "--word_timestamps",
+        action="store_true",
+        default=True,
+        help="Include per-word timestamps (enabled by default)",
+    )
     args = parser.parse_args()
 
     audio_path = os.path.abspath(args.audio)

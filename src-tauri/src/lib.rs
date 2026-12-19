@@ -24,7 +24,9 @@ use core::bin_manager::{
     start_background_tool_setup, wait_for_setup, ToolsSetupProgressPayload,
 };
 use core::clip_exporter::{export_clip_video, export_semaphore, extract_clip_frame_preview};
-use core::clip_scorer::{find_more_clip_candidates, generate_clip_candidates};
+use core::clip_scorer::{
+    convert_segments_to_hinglish, find_more_clip_candidates, generate_clip_candidates,
+};
 use core::downloader::{AppUpdateReport, Downloader, YtdlpProgressUpdate};
 use core::exporter::Exporter;
 use core::library::{
@@ -46,9 +48,9 @@ use logger::{AppLogger, CmdLogLinePayload, LogEntry};
 use media_server::MediaServer;
 use models::{
     format_duration_mmss_tenths, format_file_size, format_seconds, AudioPeak, CancellationToken,
-    ClipAspectRatio, ClipCandidate, ClipFramePreview, DownloadProgressPayload, DownloadStatus,
-    LibraryMeta, LibraryOverview, ProcessingTiming, SavedCustomClip, Segment, WebcamCropRect,
-    WebcamPosition, WhisperModelChoice,
+    CaptionStyleConfig, ClipAspectRatio, ClipCandidate, ClipFramePreview, CustomCaptionCue,
+    DownloadProgressPayload, DownloadStatus, LibraryMeta, LibraryOverview, ProcessingTiming,
+    SavedCustomClip, Segment, WebcamCropRect, WebcamPosition, WhisperModelChoice,
 };
 
 pub struct AppState {
@@ -67,6 +69,7 @@ pub struct AppState {
     pub clips: Mutex<Vec<ClipCandidate>>,
     pub video_title: Mutex<String>,
     pub detected_language: Mutex<Option<String>>,
+    pub selected_language: Mutex<Option<String>>,
     pub total_duration: Mutex<f64>,
 }
 
@@ -89,8 +92,17 @@ impl Default for AppState {
             clips: Mutex::new(Vec::new()),
             video_title: Mutex::new(String::new()),
             detected_language: Mutex::new(None),
+            selected_language: Mutex::new(None),
             total_duration: Mutex::new(0.0),
         }
+    }
+}
+
+fn normalize_language_mode(raw: Option<&str>) -> String {
+    match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        "hinglish" => "hinglish".to_string(),
+        "hi" | "hindi" => "hi".to_string(),
+        _ => "en".to_string(),
     }
 }
 
@@ -553,6 +565,12 @@ fn populate_state_from_library(
     if let Ok(mut l) = state.detected_language.lock() {
         *l = transcript.detected_language.clone();
     }
+    if let Ok(mut sl) = state.selected_language.lock() {
+        *sl = meta
+            .selected_language
+            .clone()
+            .or_else(|| transcript.detected_language.clone());
+    }
     if let Ok(mut segs) = state.segments.lock() {
         *segs = transcript.segments.clone();
     }
@@ -685,14 +703,15 @@ async fn start_transcription(
     if let Ok(mut lang) = state.detected_language.lock() {
         *lang = None;
     }
+    if let Ok(mut sl) = state.selected_language.lock() {
+        *sl = None;
+    }
 
     let whisper_choice = WhisperModelChoice::from_model_name(&model);
-    let language_mode = language
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("en")
-        .to_string();
+    let language_mode = normalize_language_mode(language.as_deref());
+    if let Ok(mut sl) = state.selected_language.lock() {
+        *sl = Some(language_mode.clone());
+    }
     AppLogger::info(format!(
         "Starting transcription run #{} (model: {}, language: {}) for: {}",
         run_id,
@@ -1407,14 +1426,15 @@ async fn reprocess_clips_audio(
     if let Ok(mut lang) = state.detected_language.lock() {
         *lang = None;
     }
+    if let Ok(mut sl) = state.selected_language.lock() {
+        *sl = None;
+    }
 
     let whisper_choice = WhisperModelChoice::from_model_name(&model);
-    let language_mode = language
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("en")
-        .to_string();
+    let language_mode = normalize_language_mode(language.as_deref());
+    if let Ok(mut sl) = state.selected_language.lock() {
+        *sl = Some(language_mode.clone());
+    }
 
     AppLogger::info(format!(
         "Reprocessing loaded audio run #{} (model: {}, language: {}) for: {}",
@@ -1831,6 +1851,9 @@ async fn attach_custom_media_source(
         if let Ok(mut sid) = state.current_session_id.lock() {
             *sid = None;
         }
+        if let Ok(mut sl) = state.selected_language.lock() {
+            *sl = None;
+        }
         if let Ok(mut t) = state.video_title.lock() {
             *t = title.clone();
         }
@@ -1861,6 +1884,9 @@ async fn attach_custom_media_source(
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         if let Ok(mut sid) = state.current_session_id.lock() {
             *sid = None;
+        }
+        if let Ok(mut sl) = state.selected_language.lock() {
+            *sl = None;
         }
         if let Ok(mut t) = state.video_title.lock() {
             *t = "Stream URL".to_string();
@@ -2052,6 +2078,9 @@ fn unload_session(state: State<'_, AppState>) -> Result<(), String> {
     if let Ok(mut lang) = state.detected_language.lock() {
         *lang = None;
     }
+    if let Ok(mut sl) = state.selected_language.lock() {
+        *sl = None;
+    }
     if let Ok(mut dur) = state.total_duration.lock() {
         *dur = 0.0;
     }
@@ -2157,9 +2186,18 @@ async fn save_transcript_txt(
     include_segment_timestamps: bool,
     include_peaks: bool,
     default_title: String,
+    language: Option<String>,
 ) -> Result<Option<String>, String> {
+    let export_segments = if language
+        .as_deref()
+        .is_some_and(|l| l.trim().eq_ignore_ascii_case("hinglish"))
+    {
+        convert_segments_to_hinglish(&segments)
+    } else {
+        segments
+    };
     let txt = Exporter::transcript_to_txt(
-        &segments,
+        &export_segments,
         &peaks,
         include_segment_timestamps,
         include_peaks,
@@ -2208,12 +2246,21 @@ async fn save_transcript_txt(
 async fn save_transcript_srt(
     segments: Vec<Segment>,
     default_title: String,
+    language: Option<String>,
 ) -> Result<Option<String>, String> {
     if segments.is_empty() {
         return Err("No transcript segments available for SRT export.".to_string());
     }
 
-    let srt = Exporter::transcript_to_srt(&segments);
+    let export_segments = if language
+        .as_deref()
+        .is_some_and(|l| l.trim().eq_ignore_ascii_case("hinglish"))
+    {
+        convert_segments_to_hinglish(&segments)
+    } else {
+        segments
+    };
+    let srt = Exporter::transcript_to_srt(&export_segments);
     let clean_stem: String = default_title
         .chars()
         .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == ' ')
@@ -2300,6 +2347,9 @@ async fn export_clip(
     aspect_ratio: ClipAspectRatio,
     webcam_position: Option<WebcamPosition>,
     webcam_crop: Option<WebcamCropRect>,
+    burn_captions: Option<bool>,
+    custom_captions: Option<Vec<CustomCaptionCue>>,
+    caption_style: Option<CaptionStyleConfig>,
     title: String,
 ) -> Result<Option<String>, String> {
     if state.is_processing.load(Ordering::SeqCst) {
@@ -2312,6 +2362,23 @@ async fn export_clip(
     let video_path = state.video_path.lock().ok().and_then(|g| g.clone());
     let audio_path = state.audio_path.lock().ok().and_then(|g| g.clone());
     let source_url = state.source_url.lock().ok().and_then(|g| g.clone());
+    let use_captions = burn_captions.unwrap_or(false);
+    let has_custom_cues = custom_captions.is_some();
+    let caption_segments = if use_captions && !has_custom_cues {
+        state.segments.lock().map(|s| s.clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let caption_language = if use_captions && !has_custom_cues {
+        state
+            .selected_language
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| state.detected_language.lock().ok().and_then(|g| g.clone()))
+    } else {
+        None
+    };
 
     let safe_name = sanitize_filename(&title, "ai_youtube_cliper");
     let default_name = format!("{}_{}.mp4", safe_name, aspect_suffix(aspect_ratio));
@@ -2379,6 +2446,11 @@ async fn export_clip(
             aspect_ratio,
             webcam_position.unwrap_or_default(),
             webcam_crop,
+            use_captions,
+            &caption_segments,
+            caption_language.as_deref(),
+            custom_captions.as_deref(),
+            caption_style.as_ref(),
             &out_path,
             Some(cb),
         )?;

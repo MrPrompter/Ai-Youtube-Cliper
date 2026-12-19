@@ -211,6 +211,43 @@ pub fn resolve_requirements_txt() -> PathBuf {
     resolve_resource_file(&["requirements.txt"])
 }
 
+/// Resolves the bundled `fonts/` directory containing static `Inter-*.ttf` files.
+pub fn resolve_fonts_dir_with(
+    resource_dir: Option<&Path>,
+    exe_parent: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(res) = resource_dir {
+        candidates.push(res.join("fonts"));
+        candidates.push(res.join("_up_").join("fonts"));
+    }
+    if let Some(exe) = exe_parent {
+        candidates.push(exe.join("fonts"));
+        candidates.push(exe.join("resources").join("fonts"));
+        candidates.push(exe.join("_up_").join("fonts"));
+        candidates.push(exe.join("resources").join("_up_").join("fonts"));
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fonts"));
+    candidates.push(PathBuf::from("src-tauri").join("fonts"));
+    candidates.push(PathBuf::from("fonts"));
+    candidates.push(PathBuf::from("..").join("src-tauri").join("fonts"));
+
+    for dir in candidates {
+        if dir.is_dir() && dir.join("Inter-Regular.ttf").is_file() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+pub fn resolve_fonts_dir() -> Option<PathBuf> {
+    let res = get_resource_dir();
+    let exe_parent = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    resolve_fonts_dir_with(res.as_deref(), exe_parent.as_deref())
+}
+
 /// Resolves the writable `data/` directory, defaulting to `app_data_dir()/data` when installed
 /// (e.g. under `C:\Program Files\`) so UAC permissions never block writes.
 pub fn resolve_data_dir() -> PathBuf {
@@ -560,7 +597,8 @@ impl WhisperWorkerRunner {
         });
 
         let lang_arg = match language.trim().to_ascii_lowercase().as_str() {
-            "hi" | "hindi" | "hinglish" => "hi",
+            "hinglish" => "hinglish",
+            "hi" | "hindi" => "hi",
             _ => "en",
         };
 
@@ -582,6 +620,7 @@ impl WhisperWorkerRunner {
                 "8",
                 "--language",
                 lang_arg,
+                "--word_timestamps",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -590,7 +629,7 @@ impl WhisperWorkerRunner {
             "CMD",
             "info",
             format!(
-                "python -u \"{}\" --audio \"{}\" --model {} --device {} --compute_type int8_float16 --batch_size 8 --language {}",
+                "python -u \"{}\" --audio \"{}\" --model {} --device {} --compute_type int8_float16 --batch_size 8 --language {} --word_timestamps",
                 worker_script.display(),
                 audio_path.display(),
                 model_choice.model_name(),
@@ -1099,6 +1138,15 @@ mod tests {
         assert_eq!(
             resolve_resource_file_with(&["workers", "peak_analyzer.py"], Some(&res_direct), None),
             worker_direct
+        );
+
+        let res_fonts = tmp.join("res_fonts");
+        let fonts_dir = res_fonts.join("fonts");
+        std::fs::create_dir_all(&fonts_dir).unwrap();
+        std::fs::write(fonts_dir.join("Inter-Regular.ttf"), b"ttf").unwrap();
+        assert_eq!(
+            resolve_fonts_dir_with(Some(&res_fonts), None),
+            Some(fonts_dir)
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

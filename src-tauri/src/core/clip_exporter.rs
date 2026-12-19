@@ -8,13 +8,16 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::bin_manager::{ffmpeg_command, ffprobe_command, ytdlp_command};
+use crate::core::clip_scorer::devanagari_to_roman_hinglish;
 use crate::core::downloader::{run_ytdlp_streaming, YtdlpProgressUpdate, YTDLP_PROGRESS_ARGS};
 use crate::core::library::extract_youtube_video_id;
-use crate::core::whisper_worker::{probe_ffmpeg_hw_encoders, probe_gpu_status, GpuVendor};
+use crate::core::whisper_worker::{
+    probe_ffmpeg_hw_encoders, probe_gpu_status, resolve_fonts_dir, GpuVendor,
+};
 use crate::logger::AppLogger;
 use crate::models::{
-    apply_low_priority_no_window, format_hms, ClipAspectRatio, ClipFramePreview, DownloadStatus,
-    WebcamCropRect, WebcamPosition,
+    apply_low_priority_no_window, format_hms, CaptionStyleConfig, ClipAspectRatio,
+    ClipFramePreview, CustomCaptionCue, DownloadStatus, Segment, WebcamCropRect, WebcamPosition,
 };
 
 static TEMP_CLIP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -586,6 +589,604 @@ pub fn build_cuda_scale_filter(aspect: ClipAspectRatio) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TimedCaptionWord {
+    text: String,
+    start: f64,
+    end: f64,
+}
+
+fn ends_with_phrase_punct(word: &str) -> bool {
+    let t = word.trim_end_matches(&['"', '\'', ')', ']'][..]);
+    t.ends_with('.')
+        || t.ends_with('!')
+        || t.ends_with('?')
+        || t.ends_with('।')
+        || t.ends_with('…')
+        || t.ends_with(',')
+}
+
+fn format_ass_timestamp(seconds: f64) -> String {
+    let safe = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    let total_cs = (safe * 100.0).round() as u64;
+    let hrs = total_cs / 360_000;
+    let mins = (total_cs % 360_000) / 6_000;
+    let secs = (total_cs % 6_000) / 100;
+    let cs = total_cs % 100;
+    format!("{}:{:02}:{:02}.{:02}", hrs, mins, secs, cs)
+}
+
+fn contains_devanagari(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c))
+}
+
+fn hex_to_ass_color(hex: &str, alpha: u8) -> String {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&clean[0..2], 16),
+            u8::from_str_radix(&clean[2..4], 16),
+            u8::from_str_radix(&clean[4..6], 16),
+        ) {
+            return format!("&H{:02X}{:02X}{:02X}{:02X}", alpha, b, g, r);
+        }
+    }
+    format!("&H{:02X}FFFFFF", alpha)
+}
+
+pub fn font_size_bounds_for_aspect(aspect: ClipAspectRatio, play_res_y: u32) -> (u32, u32, u32) {
+    match aspect {
+        ClipAspectRatio::Portrait9x16 | ClipAspectRatio::Portrait9x16Cam => (28, 64, 84),
+        ClipAspectRatio::Square1x1 => (26, 54, 72),
+        ClipAspectRatio::Landscape16x9 => {
+            let def = ((play_res_y as f64) * 0.054).round().clamp(36.0, 76.0) as u32;
+            let min_fs = ((play_res_y as f64) * 0.025).round().clamp(22.0, 36.0) as u32;
+            let max_fs = ((play_res_y as f64) * 0.078).round().clamp(48.0, 108.0) as u32;
+            (min_fs, def, max_fs)
+        }
+    }
+}
+
+pub fn compute_safe_margins(play_res_x: u32, play_res_y: u32) -> (u32, u32, u32) {
+    let margin_l = ((play_res_x as f64) * 0.08).ceil().max(24.0) as u32;
+    let margin_r = margin_l;
+    let min_margin_v = ((play_res_y as f64) * 0.06).ceil().max(20.0) as u32;
+    (margin_l, margin_r, min_margin_v)
+}
+
+fn wrap_lines_to_max_chars(raw_text: &str, max_chars: usize, hard_split_long_words: bool) -> Vec<String> {
+    let normalized = raw_text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\\n", "\n");
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for para in normalized.split('\n') {
+        let words: Vec<&str> = para.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let mut current = String::new();
+        for w in words {
+            let w_len = w.chars().count();
+            if current.is_empty() {
+                if w_len <= max_chars || !hard_split_long_words {
+                    current.push_str(w);
+                } else {
+                    let chars: Vec<char> = w.chars().collect();
+                    for chunk in chars.chunks(max_chars.max(1)) {
+                        let part: String = chunk.iter().collect();
+                        if !current.is_empty() {
+                            out_lines.push(std::mem::take(&mut current));
+                        }
+                        current = part;
+                    }
+                }
+            } else {
+                let cur_len = current.chars().count();
+                if cur_len + 1 + w_len <= max_chars {
+                    current.push(' ');
+                    current.push_str(w);
+                } else {
+                    out_lines.push(std::mem::take(&mut current));
+                    if w_len <= max_chars || !hard_split_long_words {
+                        current.push_str(w);
+                    } else {
+                        let chars: Vec<char> = w.chars().collect();
+                        for chunk in chars.chunks(max_chars.max(1)) {
+                            let part: String = chunk.iter().collect();
+                            if !current.is_empty() {
+                                out_lines.push(std::mem::take(&mut current));
+                            }
+                            current = part;
+                        }
+                    }
+                }
+            }
+        }
+        if !current.is_empty() {
+            out_lines.push(current);
+        }
+    }
+    out_lines
+}
+
+/// Wraps cue text to fit inside safe width (max 3 lines) and scales font size down if needed.
+/// Returns `(ass_escaped_text, effective_font_size, has_devanagari)`.
+pub fn wrap_and_fit_ass_cue(
+    raw_text: &str,
+    base_font_size: u32,
+    bold: bool,
+    outline_width: f32,
+    play_res_x: u32,
+    play_res_y: u32,
+    margin_l: u32,
+    margin_r: u32,
+    min_margin_v: u32,
+) -> (String, u32, bool) {
+    let has_dev = contains_devanagari(raw_text);
+    let safe_width = play_res_x.saturating_sub(margin_l + margin_r).max(120) as f64;
+    let safe_height = play_res_y.saturating_sub(min_margin_v * 2).max(120) as f64;
+    let outline_pad = (outline_width.max(0.0) as f64) * 2.0;
+    let usable_width = (safe_width - outline_pad - 16.0).max(80.0);
+
+    let char_factor = if has_dev {
+        0.62
+    } else if bold {
+        0.58
+    } else {
+        0.54
+    };
+    let max_word_factor = if has_dev {
+        0.68
+    } else if bold {
+        0.64
+    } else {
+        0.60
+    };
+
+    let normalized = raw_text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\\n", "\n");
+    let longest_word_chars = normalized
+        .split_whitespace()
+        .map(|w| w.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    let mut font_size = base_font_size.max(12);
+    while font_size > 14
+        && (longest_word_chars as f64 * (font_size as f64 * max_word_factor)) > usable_width
+    {
+        font_size = font_size.saturating_sub(2).max(14);
+    }
+
+    let (chosen_lines, chosen_fs) = loop {
+        let max_chars = ((usable_width / (font_size as f64 * char_factor)).floor() as usize).max(6);
+        let hard_split = font_size <= 16;
+        let lines = wrap_lines_to_max_chars(&normalized, max_chars, hard_split);
+        let longest_line_fits = lines
+            .iter()
+            .all(|l| l.chars().count() <= max_chars || hard_split);
+        let block_h = (lines.len().max(1) as f64) * (font_size as f64) * 1.28 + outline_pad;
+        if (lines.len() <= 3 && longest_line_fits && block_h <= safe_height) || font_size <= 12 {
+            break (lines, font_size);
+        }
+        let step = if font_size > 20 { 2 } else { 1 };
+        font_size = font_size.saturating_sub(step).max(12);
+    };
+
+    let escaped_lines: Vec<String> = chosen_lines
+        .into_iter()
+        .map(|line| {
+            line.replace('\\', "\\\\")
+                .replace('{', "\\{")
+                .replace('}', "\\}")
+        })
+        .collect();
+    let joined = escaped_lines.join("\\N");
+    (joined, chosen_fs, has_dev)
+}
+
+/// Escapes a Windows/POSIX file path for FFmpeg's 2-level filtergraph + `ass` filter parser.
+#[allow(dead_code)]
+pub fn escape_ffmpeg_ass_path(path: &Path) -> String {
+    let forward = path.to_string_lossy().replace('\\', "/");
+    let escape_level = |input: &str| -> String {
+        let mut out = String::with_capacity(input.len() + 16);
+        for ch in input.chars() {
+            if matches!(ch, '\\' | ':' | '\'' | '[' | ']' | ',' | ';' | ' ') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out
+    };
+    let l2 = escape_level(&forward);
+    escape_level(&l2)
+}
+
+/// Escapes a path for use inside single-quoted `ass='<path>':fontsdir='<dir>'` in FFmpeg filtergraphs.
+pub fn escape_ffmpeg_ass_quoted_path(path: &Path) -> String {
+    let forward = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::with_capacity(forward.len() + 16);
+    for ch in forward.chars() {
+        match ch {
+            ':' => out.push_str(r"\:"),
+            '\'' => out.push_str(r"'\\\''"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn build_ffmpeg_ass_filter(ass_path: &Path, fonts_dir: Option<&Path>) -> String {
+    let ass_esc = escape_ffmpeg_ass_quoted_path(ass_path);
+    if let Some(fd) = fonts_dir {
+        let fonts_esc = escape_ffmpeg_ass_quoted_path(fd);
+        format!("ass='{}':fontsdir='{}'", ass_esc, fonts_esc)
+    } else {
+        format!("ass='{}'", ass_esc)
+    }
+}
+
+pub fn export_target_resolution(
+    aspect: ClipAspectRatio,
+    probe: &StreamProbeInfo,
+    is_audio_only: bool,
+) -> (u32, u32) {
+    match aspect {
+        ClipAspectRatio::Portrait9x16 | ClipAspectRatio::Portrait9x16Cam => (1080, 1920),
+        ClipAspectRatio::Square1x1 => (1080, 1080),
+        ClipAspectRatio::Landscape16x9 => {
+            if is_audio_only {
+                (1920, 1080)
+            } else {
+                let w = (probe.width.unwrap_or(1920) & !1).max(2);
+                let h = (probe.height.unwrap_or(1080) & !1).max(2);
+                (w, h)
+            }
+        }
+    }
+}
+
+/// Builds ASS subtitle content for `[start_sec, end_sec]` rebased to `0.0`.
+/// Returns `None` if no transcript words overlap the exported range.
+pub fn build_clip_ass_content(
+    segments: &[Segment],
+    language: Option<&str>,
+    start_sec: f64,
+    end_sec: f64,
+    aspect: ClipAspectRatio,
+    play_res_x: u32,
+    play_res_y: u32,
+) -> Option<String> {
+    let clip_dur = (end_sec - start_sec).max(0.5);
+    let lang_norm = language.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let is_hinglish = lang_norm == "hinglish";
+
+    let mut timed_words: Vec<TimedCaptionWord> = Vec::new();
+    for seg in segments {
+        if seg.end <= start_sec || seg.start >= end_sec {
+            continue;
+        }
+        if !seg.words.is_empty() {
+            for w in &seg.words {
+                if w.end <= start_sec || w.start >= end_sec {
+                    continue;
+                }
+                let raw = w.word.trim();
+                let word_txt = if is_hinglish {
+                    devanagari_to_roman_hinglish(raw)
+                } else {
+                    raw.to_string()
+                };
+                if word_txt.is_empty() {
+                    continue;
+                }
+                let rel_s = (w.start - start_sec).clamp(0.0, clip_dur);
+                let rel_e = (w.end - start_sec).max(rel_s + 0.08).min(clip_dur);
+                if rel_e > rel_s {
+                    timed_words.push(TimedCaptionWord {
+                        text: word_txt,
+                        start: rel_s,
+                        end: rel_e,
+                    });
+                }
+            }
+        } else {
+            let seg_text = if is_hinglish {
+                devanagari_to_roman_hinglish(&seg.text)
+            } else {
+                seg.text.clone()
+            };
+            let raw_words: Vec<&str> = seg_text.split_whitespace().collect();
+            if raw_words.is_empty() {
+                continue;
+            }
+            let seg_dur = (seg.end - seg.start).max(0.1);
+            let n = raw_words.len() as f64;
+            for (idx, w_str) in raw_words.iter().enumerate() {
+                let ws = seg.start + (idx as f64 / n) * seg_dur;
+                let we = seg.start + ((idx + 1) as f64 / n) * seg_dur;
+                if we <= start_sec || ws >= end_sec {
+                    continue;
+                }
+                let rel_s = (ws - start_sec).clamp(0.0, clip_dur);
+                let rel_e = (we - start_sec).max(rel_s + 0.08).min(clip_dur);
+                if rel_e > rel_s {
+                    timed_words.push(TimedCaptionWord {
+                        text: (*w_str).to_string(),
+                        start: rel_s,
+                        end: rel_e,
+                    });
+                }
+            }
+        }
+    }
+
+    if timed_words.is_empty() {
+        return None;
+    }
+
+    timed_words.sort_by(|a, b| {
+        a.start
+            .partial_cmp(&b.start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let (min_words, target_words, max_words) = match aspect {
+        ClipAspectRatio::Portrait9x16 | ClipAspectRatio::Portrait9x16Cam => (2usize, 3usize, 4usize),
+        ClipAspectRatio::Square1x1 | ClipAspectRatio::Landscape16x9 => (4usize, 5usize, 6usize),
+    };
+
+    let mut dialogues: Vec<(f64, f64, String)> = Vec::new();
+    let mut chunk: Vec<&TimedCaptionWord> = Vec::with_capacity(max_words);
+    let mut prev_end = 0.0f64;
+
+    for (i, w) in timed_words.iter().enumerate() {
+        chunk.push(w);
+        let is_last = i + 1 >= timed_words.len();
+        let next_gap = if is_last {
+            0.0
+        } else {
+            (timed_words[i + 1].start - w.end).max(0.0)
+        };
+        let remaining = timed_words.len().saturating_sub(i + 1);
+        let should_flush = is_last
+            || chunk.len() >= max_words
+            || next_gap > 0.45
+            || (chunk.len() >= min_words && (ends_with_phrase_punct(&w.text) || next_gap > 0.35))
+            || (chunk.len() >= target_words && remaining >= min_words);
+
+        if should_flush && !chunk.is_empty() {
+            let c_start = chunk.first().unwrap().start.max(prev_end).min(clip_dur);
+            let c_end = chunk
+                .last()
+                .unwrap()
+                .end
+                .max(c_start + 0.15)
+                .min(clip_dur);
+            if c_end > c_start {
+                let joined = chunk
+                    .iter()
+                    .map(|tw| tw.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                dialogues.push((c_start, c_end, joined));
+                prev_end = c_end;
+            }
+            chunk.clear();
+        }
+    }
+
+    if dialogues.is_empty() {
+        return None;
+    }
+
+    let (_, default_fs, _) = font_size_bounds_for_aspect(aspect, play_res_y);
+    let default_style = CaptionStyleConfig {
+        font_size: default_fs,
+        bold: true,
+        text_color: "#FFFFFF".to_string(),
+        outline_color: "#000000".to_string(),
+        outline_width: 4.0,
+        shadow: 2.0,
+        background_box: false,
+        background_color: "#000000".to_string(),
+        background_opacity: 0.65,
+        vertical_position: 50.0,
+    };
+
+    let cues: Vec<CustomCaptionCue> = dialogues
+        .into_iter()
+        .map(|(start, end, text)| CustomCaptionCue { start, end, text })
+        .collect();
+
+    build_ass_from_custom_cues(&cues, Some(&default_style), aspect, play_res_x, play_res_y, clip_dur)
+}
+
+/// Builds ASS subtitle content directly from user-customized cues and style config.
+pub fn build_ass_from_custom_cues(
+    cues: &[CustomCaptionCue],
+    style_opt: Option<&CaptionStyleConfig>,
+    aspect: ClipAspectRatio,
+    play_res_x: u32,
+    play_res_y: u32,
+    clip_duration: f64,
+) -> Option<String> {
+    let clip_dur = clip_duration.max(0.5);
+    let (min_fs, def_fs, max_fs) = font_size_bounds_for_aspect(aspect, play_res_y);
+    let (margin_l, margin_r, min_margin_v) = compute_safe_margins(play_res_x, play_res_y);
+
+    let style_cfg = style_opt.cloned().unwrap_or(CaptionStyleConfig {
+        font_size: def_fs,
+        bold: true,
+        text_color: "#FFFFFF".to_string(),
+        outline_color: "#000000".to_string(),
+        outline_width: 4.0,
+        shadow: 2.0,
+        background_box: false,
+        background_color: "#000000".to_string(),
+        background_opacity: 0.65,
+        vertical_position: 50.0,
+    });
+
+    let base_font_size = style_cfg.font_size.clamp(min_fs, max_fs);
+    let bold_flag = if style_cfg.bold { -1 } else { 0 };
+    let primary_colour = hex_to_ass_color(&style_cfg.text_color, 0x00);
+
+    let outline_w = style_cfg.outline_width.clamp(0.0, 12.0);
+    let shadow_d = style_cfg.shadow.clamp(0.0, 10.0);
+
+    let (border_style, outline_colour, back_colour, style_outline) = if style_cfg.background_box {
+        let bg_alpha = ((1.0 - style_cfg.background_opacity.clamp(0.1, 1.0)) * 255.0).round() as u8;
+        let bg_ass = hex_to_ass_color(&style_cfg.background_color, bg_alpha);
+        (3u8, bg_ass, "&H80000000".to_string(), outline_w.max(6.0))
+    } else {
+        let out_ass = hex_to_ass_color(&style_cfg.outline_color, 0x00);
+        (1u8, out_ass, "&H80000000".to_string(), outline_w)
+    };
+
+    let v_pos = if style_cfg.vertical_position.is_finite() {
+        style_cfg.vertical_position.clamp(8.0, 92.0)
+    } else {
+        50.0
+    };
+    let (alignment, margin_v) = if (v_pos - 50.0).abs() < 1.5 {
+        (5u8, 0u32)
+    } else if v_pos < 50.0 {
+        let mv = ((play_res_y as f64) * (v_pos as f64 / 100.0)).round() as u32;
+        let max_mv = ((play_res_y as f64) * 0.44).round() as u32;
+        (8u8, mv.clamp(min_margin_v, max_mv.max(min_margin_v)))
+    } else {
+        let mv = ((play_res_y as f64) * ((100.0 - v_pos as f64) / 100.0)).round() as u32;
+        let max_mv = ((play_res_y as f64) * 0.44).round() as u32;
+        (2u8, mv.clamp(min_margin_v, max_mv.max(min_margin_v)))
+    };
+
+    let mut events = String::new();
+    let mut count = 0usize;
+
+    for cue in cues {
+        let trimmed = cue.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let s = if cue.start.is_finite() {
+            cue.start.clamp(0.0, (clip_dur - 0.1).max(0.0))
+        } else {
+            0.0
+        };
+        let e = if cue.end.is_finite() {
+            cue.end.clamp(s + 0.1, clip_dur)
+        } else {
+            (s + 1.0).min(clip_dur)
+        };
+        if e <= s {
+            continue;
+        }
+
+        let (escaped_text, cue_fs, has_dev) = wrap_and_fit_ass_cue(
+            trimmed,
+            base_font_size,
+            style_cfg.bold,
+            outline_w,
+            play_res_x,
+            play_res_y,
+            margin_l,
+            margin_r,
+            min_margin_v,
+        );
+        if escaped_text.is_empty() {
+            continue;
+        }
+
+        let style_name = if has_dev { "Hindi" } else { "Default" };
+        let fs_prefix = if cue_fs != base_font_size {
+            format!("{{\\fs{}}}", cue_fs)
+        } else {
+            String::new()
+        };
+
+        events.push_str(&format!(
+            "Dialogue: 0,{},{},{style_name},,0,0,0,,{fs_prefix}{escaped_text}\n",
+            format_ass_timestamp(s),
+            format_ass_timestamp(e),
+        ));
+        count += 1;
+    }
+
+    if count == 0 {
+        return None;
+    }
+
+    let style_common = format!(
+        "{base_font_size},{primary_colour},&H0000FFFF,{outline_colour},{back_colour},{bold_flag},0,0,0,100,100,0,0,{border_style},{style_outline:.1},{shadow_d:.1},{alignment},{margin_l},{margin_r},{margin_v},1"
+    );
+
+    let ass = format!(
+        "[Script Info]\n\
+ScriptType: v4.00+\n\
+WrapStyle: 0\n\
+ScaledBorderAndShadow: yes\n\
+PlayResX: {play_res_x}\n\
+PlayResY: {play_res_y}\n\
+\n\
+[V4+ Styles]\n\
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+Style: Default,Inter,{style_common}\n\
+Style: Hindi,Nirmala UI,{style_common}\n\
+\n\
+[Events]\n\
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+{events}"
+    );
+
+    Some(ass)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_clip_ass_file(
+    temp_dir: &Path,
+    segments: &[Segment],
+    language: Option<&str>,
+    custom_captions: Option<&[CustomCaptionCue]>,
+    caption_style: Option<&CaptionStyleConfig>,
+    start_sec: f64,
+    end_sec: f64,
+    aspect: ClipAspectRatio,
+    probe: &StreamProbeInfo,
+    is_audio_only: bool,
+) -> Option<PathBuf> {
+    let (res_x, res_y) = export_target_resolution(aspect, probe, is_audio_only);
+    let clip_dur = (end_sec - start_sec).max(0.5);
+    let content = if let Some(cues) = custom_captions {
+        build_ass_from_custom_cues(cues, caption_style, aspect, res_x, res_y, clip_dur)?
+    } else {
+        build_clip_ass_content(segments, language, start_sec, end_sec, aspect, res_x, res_y)?
+    };
+    let ass_path = temp_dir.join("captions.ass");
+    if std::fs::write(&ass_path, content.as_bytes()).is_ok() {
+        Some(ass_path)
+    } else {
+        None
+    }
+}
+
+fn append_ass_to_filtergraph(fg: &str, suffix_before_v: &str) -> String {
+    if let Some(stripped) = fg.strip_suffix("[v]") {
+        format!("{}{}[v]", stripped, suffix_before_v)
+    } else {
+        format!("{}{}", fg, suffix_before_v)
+    }
+}
+
 fn build_audio_only_gpu_filter(aspect: ClipAspectRatio, backend: GpuBackend) -> String {
     let (w, h, wave_y) = match aspect {
         ClipAspectRatio::Portrait9x16 | ClipAspectRatio::Portrait9x16Cam => (1080, 1920, 860),
@@ -1043,6 +1644,7 @@ fn run_ffmpeg_gpu_pass(
     duration: f64,
     separate_audio: Option<&AudioSourceSpec>,
     video_has_copyable_audio: bool,
+    ass_subtitle_path: Option<&Path>,
     output_mp4: &Path,
     on_download: Option<&Arc<dyn Fn(YtdlpProgressUpdate) + Send + Sync>>,
 ) -> Result<(), String> {
@@ -1129,18 +1731,63 @@ fn run_ffmpeg_gpu_pass(
         ]);
     }
 
+    let fonts_dir = resolve_fonts_dir();
+    let ass_filter = ass_subtitle_path.map(|p| build_ffmpeg_ass_filter(p, fonts_dir.as_deref()));
+
     match mode {
         GpuMode::CudaDirect => {
-            let fg = build_cuda_scale_filter(ClipAspectRatio::Landscape16x9).unwrap();
+            let base = build_cuda_scale_filter(ClipAspectRatio::Landscape16x9).unwrap();
+            let fg = if let Some(ref af) = ass_filter {
+                append_ass_to_filtergraph(
+                    &base,
+                    &format!(",hwdownload,format=nv12,{},hwupload_cuda", af),
+                )
+            } else {
+                base
+            };
             cmd.args(["-filter_complex", &fg, "-map", "[v]"]);
         }
         GpuMode::D3d11Direct => {
-            cmd.args(["-map", "0:v"]);
+            if let Some(ref af) = ass_filter {
+                let fg = format!("[0:v]hwdownload,format=nv12,{}[v]", af);
+                cmd.args(["-filter_complex", &fg, "-map", "[v]"]);
+            } else {
+                cmd.args(["-map", "0:v"]);
+            }
         }
-        GpuMode::CudaCuvidCrop { filter_complex, .. }
-        | GpuMode::VulkanPlacebo { filter_complex }
-        | GpuMode::AudioOnlyGpu { filter_complex } => {
-            cmd.args(["-filter_complex", filter_complex, "-map", "[v]"]);
+        GpuMode::CudaCuvidCrop { filter_complex, .. } => {
+            let fg = if let Some(ref af) = ass_filter {
+                append_ass_to_filtergraph(
+                    filter_complex,
+                    &format!(",hwdownload,format=nv12,{},hwupload_cuda", af),
+                )
+            } else {
+                filter_complex.clone()
+            };
+            cmd.args(["-filter_complex", &fg, "-map", "[v]"]);
+        }
+        GpuMode::VulkanPlacebo { filter_complex } => {
+            let fg = if let Some(ref af) = ass_filter {
+                append_ass_to_filtergraph(
+                    filter_complex,
+                    &format!(",hwdownload,format=yuv420p,{}", af),
+                )
+            } else {
+                filter_complex.clone()
+            };
+            cmd.args(["-filter_complex", &fg, "-map", "[v]"]);
+        }
+        GpuMode::AudioOnlyGpu { filter_complex } => {
+            let fg = if let Some(ref af) = ass_filter {
+                if let Some(prefix) = filter_complex.strip_suffix(",hwupload_cuda[v]") {
+                    format!("{},{},hwupload_cuda[v]", prefix, af)
+                } else {
+                    append_ass_to_filtergraph(filter_complex, &format!(",{}", af))
+                }
+            } else {
+                filter_complex.clone()
+            };
+            cmd.args(["-filter_complex", &fg, "-map", "[v]"]);
         }
     }
 
@@ -1255,6 +1902,11 @@ pub fn export_clip_video(
     aspect: ClipAspectRatio,
     webcam_pos: WebcamPosition,
     webcam_crop: Option<WebcamCropRect>,
+    burn_captions: bool,
+    caption_segments: &[Segment],
+    caption_language: Option<&str>,
+    custom_captions: Option<&[CustomCaptionCue]>,
+    caption_style: Option<&CaptionStyleConfig>,
     output_mp4: &Path,
     on_download: Option<Arc<dyn Fn(YtdlpProgressUpdate) + Send + Sync>>,
 ) -> Result<(), String> {
@@ -1306,10 +1958,16 @@ pub fn export_clip_video(
         aspect,
         webcam_pos,
         webcam_crop,
+        burn_captions,
+        caption_segments,
+        caption_language,
+        custom_captions,
+        caption_style,
         output_mp4,
         on_download.as_ref(),
     );
 
+    let _ = std::fs::remove_file(temp_dir.join("captions.ass"));
     let _ = std::fs::remove_dir_all(&temp_dir);
     result
 }
@@ -1326,6 +1984,11 @@ fn export_clip_video_inner(
     aspect: ClipAspectRatio,
     webcam_pos: WebcamPosition,
     webcam_crop: Option<WebcamCropRect>,
+    burn_captions: bool,
+    caption_segments: &[Segment],
+    caption_language: Option<&str>,
+    custom_captions: Option<&[CustomCaptionCue]>,
+    caption_style: Option<&CaptionStyleConfig>,
     output_mp4: &Path,
     on_download: Option<&Arc<dyn Fn(YtdlpProgressUpdate) + Send + Sync>>,
 ) -> Result<(), String> {
@@ -1426,9 +2089,25 @@ fn export_clip_video_inner(
         };
         let video_audio_copy = can_stream_copy_audio_to_mp4(&vp_str, probe.audio_codec.as_deref());
         let mode = plan_gpu_pipeline(backend, aspect, webcam_pos, webcam_crop, &probe, false);
+        let ass_file = if burn_captions {
+            prepare_clip_ass_file(
+                temp_dir,
+                caption_segments,
+                caption_language,
+                custom_captions,
+                caption_style,
+                start_sec,
+                end_sec,
+                aspect,
+                &probe,
+                false,
+            )
+        } else {
+            None
+        };
 
         emit_progress_start("Starting GPU export...");
-        return match run_ffmpeg_gpu_pass(
+        let res = match run_ffmpeg_gpu_pass(
             backend,
             &mode,
             &vp_str,
@@ -1436,6 +2115,7 @@ fn export_clip_video_inner(
             duration,
             use_separate_audio,
             video_audio_copy,
+            ass_file.as_deref(),
             output_mp4,
             on_download,
         ) {
@@ -1445,6 +2125,10 @@ fn export_clip_video_inner(
             }
             Err(err) => Err(abort_gpu_error(err)),
         };
+        if let Some(ref p) = ass_file {
+            let _ = std::fs::remove_file(p);
+        }
+        return res;
     }
 
     // Path B: Single-pass HTTP URL + local library audio (zero temp yt_clip_src.mp4)
@@ -1480,6 +2164,22 @@ fn export_clip_video_inner(
             &entry.probe,
             false,
         );
+        let mut ass_file = if burn_captions {
+            prepare_clip_ass_file(
+                temp_dir,
+                caption_segments,
+                caption_language,
+                custom_captions,
+                caption_style,
+                start_sec,
+                end_sec,
+                aspect,
+                &entry.probe,
+                false,
+            )
+        } else {
+            None
+        };
 
         emit_progress_start("Starting GPU single-pass export...");
         let first_attempt = run_ffmpeg_gpu_pass(
@@ -1490,12 +2190,16 @@ fn export_clip_video_inner(
             duration,
             sep_audio.as_ref(),
             video_audio_copy,
+            ass_file.as_deref(),
             output_mp4,
             on_download,
         );
 
         let err = match first_attempt {
             Ok(()) => {
+                if let Some(ref p) = ass_file {
+                    let _ = std::fs::remove_file(p);
+                }
                 finish_ok(&mode);
                 return Ok(());
             }
@@ -1517,6 +2221,20 @@ fn export_clip_video_inner(
                 &entry.probe,
                 false,
             );
+            if burn_captions && ass_file.is_none() {
+                ass_file = prepare_clip_ass_file(
+                    temp_dir,
+                    caption_segments,
+                    caption_language,
+                    custom_captions,
+                    caption_style,
+                    start_sec,
+                    end_sec,
+                    aspect,
+                    &entry.probe,
+                    false,
+                );
+            }
             match run_ffmpeg_gpu_pass(
                 backend,
                 &mode,
@@ -1525,10 +2243,14 @@ fn export_clip_video_inner(
                 duration,
                 sep_audio.as_ref(),
                 video_audio_copy,
+                ass_file.as_deref(),
                 output_mp4,
                 on_download,
             ) {
                 Ok(()) => {
+                    if let Some(ref p) = ass_file {
+                        let _ = std::fs::remove_file(p);
+                    }
                     finish_ok(&mode);
                     return Ok(());
                 }
@@ -1566,9 +2288,25 @@ fn export_clip_video_inner(
                 &dl_probe,
                 false,
             );
+            let dl_ass = if burn_captions {
+                prepare_clip_ass_file(
+                    temp_dir,
+                    caption_segments,
+                    caption_language,
+                    custom_captions,
+                    caption_style,
+                    start_sec,
+                    end_sec,
+                    aspect,
+                    &dl_probe,
+                    false,
+                )
+            } else {
+                None
+            };
 
             emit_progress_start("GPU encoding stream-copied slice...");
-            return match run_ffmpeg_gpu_pass(
+            let res = match run_ffmpeg_gpu_pass(
                 backend,
                 &dl_mode,
                 &dl_str,
@@ -1576,6 +2314,7 @@ fn export_clip_video_inner(
                 duration,
                 fallback_audio,
                 dl_audio_copy,
+                dl_ass.as_deref(),
                 output_mp4,
                 on_download,
             ) {
@@ -1585,8 +2324,15 @@ fn export_clip_video_inner(
                 }
                 Err(e3) => Err(abort_gpu_error(e3)),
             };
+            if let Some(ref p) = dl_ass {
+                let _ = std::fs::remove_file(p);
+            }
+            return res;
         }
 
+        if let Some(ref p) = ass_file {
+            let _ = std::fs::remove_file(p);
+        }
         return Err(abort_gpu_error(err_after_refresh));
     }
 
@@ -1602,8 +2348,24 @@ fn export_clip_video_inner(
             &StreamProbeInfo::default(),
             true,
         );
+        let ass_file = if burn_captions {
+            prepare_clip_ass_file(
+                temp_dir,
+                caption_segments,
+                caption_language,
+                custom_captions,
+                caption_style,
+                start_sec,
+                end_sec,
+                aspect,
+                &StreamProbeInfo::default(),
+                true,
+            )
+        } else {
+            None
+        };
         emit_progress_start("Starting GPU audio-visualizer export...");
-        return match run_ffmpeg_gpu_pass(
+        let res = match run_ffmpeg_gpu_pass(
             backend,
             &mode,
             &ap_str,
@@ -1611,6 +2373,7 @@ fn export_clip_video_inner(
             duration,
             None,
             copy_ok,
+            ass_file.as_deref(),
             output_mp4,
             on_download,
         ) {
@@ -1620,6 +2383,10 @@ fn export_clip_video_inner(
             }
             Err(err) => Err(abort_gpu_error(err)),
         };
+        if let Some(ref p) = ass_file {
+            let _ = std::fs::remove_file(p);
+        }
+        return res;
     }
 
     Err("No video or audio source available to export.".to_string())
@@ -1799,5 +2566,144 @@ mod tests {
         assert!(fg.contains("pos_w=1080:pos_h=620"));
         assert!(fg.contains("pos_x=0:pos_y=620:pos_w=1080:pos_h=1300"));
         assert!(fg.contains("1080/1300"));
+    }
+
+    #[test]
+    fn test_ass_caption_generation_slicing_chunking_and_fonts() {
+        use crate::models::Word;
+
+        let segs = vec![
+            Segment {
+                id: 1,
+                start: 10.0,
+                end: 16.0,
+                start_formatted: "00:00:10".to_string(),
+                end_formatted: "00:00:16".to_string(),
+                text: "one two three four five six seven".to_string(),
+                words: vec![
+                    Word { word: " one".to_string(), start: 10.2, end: 10.8, start_formatted: None, end_formatted: None, probability: None },
+                    Word { word: " two".to_string(), start: 10.8, end: 11.4, start_formatted: None, end_formatted: None, probability: None },
+                    Word { word: " three".to_string(), start: 11.4, end: 12.0, start_formatted: None, end_formatted: None, probability: None },
+                    Word { word: " four".to_string(), start: 12.0, end: 12.6, start_formatted: None, end_formatted: None, probability: None },
+                    Word { word: " five".to_string(), start: 12.6, end: 13.2, start_formatted: None, end_formatted: None, probability: None },
+                    Word { word: " six".to_string(), start: 13.2, end: 13.8, start_formatted: None, end_formatted: None, probability: None },
+                    Word { word: " seven".to_string(), start: 13.8, end: 14.5, start_formatted: None, end_formatted: None, probability: None },
+                ],
+                is_streamer: None,
+                streamer_score: None,
+            },
+            // Fallback segment with no word timestamps (even split)
+            Segment {
+                id: 2,
+                start: 16.0,
+                end: 20.0,
+                start_formatted: "00:00:16".to_string(),
+                end_formatted: "00:00:20".to_string(),
+                text: "अरे भाई क्या सीन".to_string(),
+                words: Vec::new(),
+                is_streamer: None,
+                streamer_score: None,
+            },
+        ];
+
+        // Vertical 9:16 -> PlayRes 1080x1920, Inter font, MarginL/R >= 8% (87), Alignment=5, MarginV=0
+        let ass_vert = build_clip_ass_content(
+            &segs,
+            Some("hinglish"),
+            10.0,
+            20.0,
+            ClipAspectRatio::Portrait9x16,
+            1080,
+            1920,
+        )
+        .expect("expected ASS output");
+        assert!(ass_vert.contains("PlayResX: 1080"));
+        assert!(ass_vert.contains("PlayResY: 1920"));
+        assert!(ass_vert.contains("WrapStyle: 0"));
+        assert!(ass_vert.contains("Style: Default,Inter,64,"));
+        assert!(ass_vert.contains("Style: Hindi,Nirmala UI,64,"));
+        assert!(ass_vert.contains(",1,4.0,2.0,5,87,87,0,1"));
+        assert!(ass_vert.contains("Dialogue: 0,0:00:00.20,"));
+        assert!(ass_vert.contains(",Default,,0,0,0,,"));
+        assert!(ass_vert.contains("arre bhai kya"));
+        assert!(!ass_vert.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c)));
+
+        // Hindi mode -> Hindi cues use Hindi style (Nirmala UI), Latin cues use Default (Inter)
+        let ass_hi = build_clip_ass_content(
+            &segs,
+            Some("hi"),
+            10.0,
+            20.0,
+            ClipAspectRatio::Landscape16x9,
+            1920,
+            1080,
+        )
+        .expect("expected Hindi ASS output");
+        assert!(ass_hi.contains("PlayResX: 1920"));
+        assert!(ass_hi.contains("PlayResY: 1080"));
+        assert!(ass_hi.contains("Style: Default,Inter,"));
+        assert!(ass_hi.contains("Style: Hindi,Nirmala UI,"));
+        assert!(ass_hi.contains(",154,154,0,1"));
+        assert!(ass_hi.contains(",Default,,0,0,0,,one two three"));
+        assert!(ass_hi.contains(",Hindi,,0,0,0,,अरे भाई क्या सीन"));
+    }
+
+    #[test]
+    fn test_custom_captions_style_safe_clamping_and_ass_escaping() {
+        let cues = vec![
+            CustomCaptionCue {
+                start: 0.0,
+                end: 2.5,
+                text: "Hello {world} line1\\nline2".to_string(),
+            },
+            CustomCaptionCue {
+                start: 2.5,
+                end: 6.0,
+                text: "SUPERCALIFRAGILISTICEXPIALIDOCIOUS_UNBROKEN_WORD_THAT_MUST_SCALE_DOWN_TO_FIT_SAFELY".to_string(),
+            },
+        ];
+        let style = CaptionStyleConfig {
+            font_size: 80,
+            bold: true,
+            text_color: "#FFCC00".to_string(),
+            outline_color: "#112233".to_string(),
+            outline_width: 3.0,
+            shadow: 1.5,
+            background_box: true,
+            background_color: "#000000".to_string(),
+            background_opacity: 0.6,
+            vertical_position: 88.0,
+        };
+        let ass = build_ass_from_custom_cues(
+            &cues,
+            Some(&style),
+            ClipAspectRatio::Portrait9x16,
+            1080,
+            1920,
+            8.0,
+        )
+        .expect("expected custom ASS");
+        // #FFCC00 -> BGR &H0000CCFF
+        assert!(ass.contains("&H0000CCFF"));
+        // Vertical position 88% -> Alignment=2, MarginV >= 6% of 1920 (116)
+        assert!(ass.contains(",2,87,87,230,1"));
+        // Escaped { } and literal \n -> \N
+        assert!(ass.contains(r"Hello \{world\} line1\Nline2"));
+        // Long unbroken word auto-scales font size below base 80
+        assert!(ass.contains(r"{\fs"));
+    }
+
+    #[test]
+    fn test_escape_ffmpeg_ass_path_windows() {
+        let p = Path::new(r"C:\Users\O'Brien\Temp Dir\captions.ass");
+        let escaped = escape_ffmpeg_ass_path(p);
+        assert!(!escaped.contains('\\') || escaped.contains(r"\\"));
+        assert!(escaped.contains("C\\\\\\:/Users/O\\\\\\'Brien/Temp\\\\\\ Dir/captions.ass"));
+
+        let f = build_ffmpeg_ass_filter(p, Some(Path::new(r"C:\Program Files\App\fonts")));
+        assert_eq!(
+            f,
+            r"ass='C\:/Users/O'\\\''Brien/Temp Dir/captions.ass':fontsdir='C\:/Program Files/App/fonts'"
+        );
     }
 }

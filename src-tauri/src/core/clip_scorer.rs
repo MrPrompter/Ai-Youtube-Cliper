@@ -1192,6 +1192,32 @@ pub fn devanagari_to_roman_hinglish(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Fallback helper that Roman-converts saved transcript segments for Hinglish viewing/export
+/// without altering any segment or word timestamps.
+pub fn convert_segments_to_hinglish(segments: &[Segment]) -> Vec<Segment> {
+    segments
+        .iter()
+        .map(|seg| {
+            let mut next = seg.clone();
+            if next.text.chars().any(|c| is_devanagari_char(c) || c == '।' || c == '॥') {
+                next.text = devanagari_to_roman_hinglish(&next.text);
+            }
+            for w in &mut next.words {
+                if w.word.chars().any(|c| is_devanagari_char(c) || c == '।' || c == '॥') {
+                    let had_leading_space = w.word.starts_with(char::is_whitespace);
+                    let converted = devanagari_to_roman_hinglish(w.word.trim());
+                    w.word = if had_leading_space && !converted.is_empty() {
+                        format!(" {}", converted)
+                    } else {
+                        converted
+                    };
+                }
+            }
+            next
+        })
+        .collect()
+}
+
 fn build_catchy_hook_title(segs: &[&Segment], start_sec: f64) -> String {
     let streamer_only: Vec<&Segment> = segs
         .iter()
@@ -1494,5 +1520,28 @@ mod tests {
             "Expected zero filler clips from find_more_clip_candidates, got {}",
             more.len()
         );
+    }
+
+    #[test]
+    fn test_convert_segments_to_hinglish_preserves_timestamps() {
+        let mut s = make_seg(1, 12.5, 18.0, "अरे भाई GPU check करो!");
+        s.words = vec![
+            Word { word: " अरे".to_string(), start: 12.5, end: 13.0, start_formatted: None, end_formatted: None, probability: Some(0.9) },
+            Word { word: " भाई".to_string(), start: 13.0, end: 13.6, start_formatted: None, end_formatted: None, probability: Some(0.9) },
+            Word { word: " GPU".to_string(), start: 13.6, end: 14.2, start_formatted: None, end_formatted: None, probability: Some(0.9) },
+            Word { word: " check".to_string(), start: 14.2, end: 15.0, start_formatted: None, end_formatted: None, probability: Some(0.9) },
+            Word { word: " करो!".to_string(), start: 15.0, end: 16.0, start_formatted: None, end_formatted: None, probability: Some(0.9) },
+        ];
+        let out = convert_segments_to_hinglish(&[s.clone()]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].start, s.start);
+        assert_eq!(out[0].end, s.end);
+        assert_eq!(out[0].words.len(), s.words.len());
+        for (orig, conv) in s.words.iter().zip(out[0].words.iter()) {
+            assert_eq!(orig.start, conv.start);
+            assert_eq!(orig.end, conv.end);
+            assert!(!conv.word.chars().any(is_devanagari_char));
+        }
+        assert!(out[0].text.contains("GPU check"));
     }
 }

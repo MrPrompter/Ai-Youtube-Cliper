@@ -6,7 +6,7 @@ export type NavLayout = "top" | "left";
 
 export type WhisperModelId = "large-v3-turbo" | "large-v3" | "small";
 
-export type LanguageMode = "hi" | "en";
+export type LanguageMode = "en" | "hinglish" | "hi";
 
 export const LANGUAGE_MODES: {
   id: LanguageMode;
@@ -23,12 +23,26 @@ export const LANGUAGE_MODES: {
     badge: "Default",
   },
   {
+    id: "hinglish",
+    label: "Hinglish",
+    shortLabel: "Hinglish",
+    hint: "Roman-script Hindi & English mix",
+  },
+  {
     id: "hi",
-    label: "Hindi / Hinglish",
-    shortLabel: "Hindi / Hinglish",
-    hint: "Bilingual Hindi & English audio",
+    label: "Hindi",
+    shortLabel: "Hindi",
+    hint: "Devanagari Hindi script",
   },
 ];
+
+export function normalizeLanguageMode(raw?: string | null): LanguageMode | null {
+  const clean = raw?.trim().toLowerCase();
+  if (clean === "en" || clean === "hinglish" || clean === "hi") {
+    return clean;
+  }
+  return null;
+}
 
 export interface WhisperModelOption {
   id: WhisperModelId;
@@ -109,6 +123,26 @@ export interface ClipFramePreview {
   height: number;
 }
 
+export interface CustomCaptionCue {
+  id: string;
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface CaptionStyleConfig {
+  fontSize: number;
+  bold: boolean;
+  textColor: string;
+  outlineColor: string;
+  outlineWidth: number;
+  shadow: number;
+  backgroundBox: boolean;
+  backgroundColor: string;
+  backgroundOpacity: number;
+  verticalPosition: number;
+}
+
 export interface ClipCandidate {
   id: string;
   title: string;
@@ -127,6 +161,7 @@ export interface SavedCustomClip extends ClipCandidate {
   aspect_ratio?: ClipAspectRatio | null;
   webcam_position?: WebcamPosition | null;
   webcam_crop?: WebcamCropRect | null;
+  burn_captions?: boolean | null;
 }
 
 export interface ProcessingTiming {
@@ -382,6 +417,185 @@ export function buildYouTubeTimestampUrl(rawUrl: string, startSec: number): stri
   if (!videoId) return null;
   const t = Math.max(0, Math.floor(startSec));
   return `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&t=${t}s`;
+}
+
+const DEVANAGARI_TEST_RE = /[\u0900-\u097F।॥]/;
+const DEVANAGARI_CHAR_RE = /[\u0900-\u097F]/;
+
+const HINGLISH_WORD_DICT: Record<string, string> = {
+  "मैं": "main", "में": "mein", "हूँ": "hoon", "हूं": "hoon", "है": "hai", "हैं": "hain",
+  "हो": "ho", "था": "tha", "थी": "thi", "थे": "the", "थीं": "thin",
+  "हाँ": "haan", "हां": "haan", "नहीं": "nahin", "नही": "nahi", "ना": "na", "मत": "mat",
+  "क्या": "kya", "क्यों": "kyun", "क्योंकि": "kyunki", "कैसे": "kaise", "कहाँ": "kahan",
+  "कहां": "kahan", "यहाँ": "yahan", "यहां": "yahan", "वहाँ": "wahan", "वहां": "wahan",
+  "कौन": "kaun", "कब": "kab", "और": "aur", "भी": "bhi", "अभी": "abhi", "कभी": "kabhi",
+  "ये": "ye", "यह": "yeh", "वो": "wo", "वह": "woh", "तो": "toh", "ही": "hi",
+  "पर": "par", "पे": "pe", "से": "se", "ने": "ne", "को": "ko", "का": "ka",
+  "के": "ke", "की": "ki", "कि": "ki", "हम": "hum", "तुम": "tum", "आप": "aap",
+  "मेरा": "mera", "मेरी": "meri", "मेरे": "mere", "भाई": "bhai", "यार": "yaar",
+  "अरे": "arre", "दोस्तों": "dosto", "दोस्त": "dost", "लोग": "log",
+  "देखो": "dekho", "देख": "dekh", "सुनो": "suno", "रुको": "ruko", "चलो": "chalo",
+  "बोलो": "bolo", "करो": "karo", "करना": "karna", "किया": "kiya", "दिया": "diya",
+  "लिया": "liya", "गया": "gaya", "गई": "gayi", "गयी": "gayi", "रहा": "raha",
+  "रही": "rahi", "रहे": "rahe", "होगा": "hoga", "हुआ": "hua", "अच्छा": "accha",
+  "अच्छी": "acchi", "ठीक": "theek", "बहुत": "bahut", "ज्यादा": "zyada", "ज़्यादा": "zyada",
+  "लेकिन": "lekin", "मगर": "magar", "अगर": "agar", "फिर": "phir", "अचानक": "achanak",
+  "इसलिए": "isliye", "पहले": "pehle", "बाद": "baad", "सिर्फ": "sirf", "बस": "bas",
+  "बिल्कुल": "bilkul", "एकदम": "ekdam", "मतलब": "matlab", "सच": "sach", "पता": "pata",
+  "सही": "sahi", "गलत": "galat", "मजा": "maza", "मज़ा": "maza", "कमाल": "kamaal",
+  "मस्त": "mast", "जबरदस्त": "zabardast", "ज़बरदस्त": "zabardast",
+};
+
+const HINGLISH_INDEP_VOWELS: Record<string, string> = {
+  "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo",
+  "ऋ": "ri", "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au", "ऑ": "o", "ऍ": "e",
+};
+
+const HINGLISH_MATRAS: Record<string, string> = {
+  "ा": "a", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo",
+  "ृ": "ri", "े": "e", "ै": "ai", "ो": "o", "ौ": "au", "ॉ": "o", "ॅ": "e",
+};
+
+const HINGLISH_CONSONANTS: Record<string, string> = {
+  "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "ng",
+  "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "ny",
+  "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+  "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+  "प": "p", "फ": "ph", "ब": "b", "भ": "bh", "म": "m",
+  "य": "y", "र": "r", "ल": "l", "व": "v",
+  "श": "sh", "ष": "sh", "स": "s", "ह": "h", "ळ": "l",
+};
+
+function transliterateDevanagariWord(word: string): string {
+  if (!word || !DEVANAGARI_CHAR_RE.test(word)) return word;
+  const direct = HINGLISH_WORD_DICT[word];
+  if (direct) return direct;
+
+  type Unit =
+    | { kind: "V" | "NASAL" | "OTHER" | "CHAL"; text: string }
+    | { kind: "C"; base: string }
+    | { kind: "CV"; base: string; vowel: string };
+
+  const units: Unit[] = [];
+  const chars = Array.from(word);
+  let i = 0;
+  while (i < chars.length) {
+    const ch = chars[i];
+    if (HINGLISH_INDEP_VOWELS[ch]) {
+      units.push({ kind: "V", text: HINGLISH_INDEP_VOWELS[ch] });
+      i++;
+    } else if (HINGLISH_CONSONANTS[ch]) {
+      let base = HINGLISH_CONSONANTS[ch];
+      i++;
+      if (i < chars.length && chars[i] === "़") {
+        if (ch === "क") base = "q";
+        else if (ch === "ज") base = "z";
+        else if (ch === "फ") base = "f";
+        i++;
+      }
+      if (i < chars.length && chars[i] === "्") {
+        units.push({ kind: "CHAL", text: base });
+        i++;
+      } else if (i < chars.length && HINGLISH_MATRAS[chars[i]]) {
+        units.push({ kind: "CV", base, vowel: HINGLISH_MATRAS[chars[i]] });
+        i++;
+      } else {
+        units.push({ kind: "C", base });
+      }
+    } else if (ch === "ं" || ch === "ँ") {
+      const next = chars[i + 1] ?? "";
+      const nasal = ch === "ं" && ["प", "फ", "ब", "भ", "म"].includes(next) ? "m" : "n";
+      units.push({ kind: "NASAL", text: nasal });
+      i++;
+    } else if (ch === "ः") {
+      units.push({ kind: "NASAL", text: "h" });
+      i++;
+    } else if (ch === "।" || ch === "॥") {
+      units.push({ kind: "OTHER", text: "." });
+      i++;
+    } else {
+      const digitIdx = "०१२३४५६७८९".indexOf(ch);
+      if (digitIdx >= 0) {
+        units.push({ kind: "OTHER", text: String(digitIdx) });
+      }
+      i++;
+    }
+  }
+
+  let out = "";
+  for (let idx = 0; idx < units.length; idx++) {
+    const u = units[idx];
+    if (u.kind === "CV") {
+      out += u.base + u.vowel;
+    } else if (u.kind === "C") {
+      const isLast =
+        idx === units.length - 1 ||
+        (idx === units.length - 2 &&
+          (units[units.length - 1].kind === "NASAL" || units[units.length - 1].kind === "OTHER"));
+      const prevHal = idx > 0 && units[idx - 1].kind === "CHAL";
+      const prevVowel =
+        idx > 0 && (units[idx - 1].kind === "V" || units[idx - 1].kind === "CV" || units[idx - 1].kind === "C");
+      const nextCv = idx + 1 < units.length && units[idx + 1].kind === "CV";
+      const dropSchwa =
+        (isLast && units.length > 1 && !prevHal) || (idx > 0 && idx < units.length - 1 && prevVowel && !prevHal && nextCv);
+      out += dropSchwa ? u.base : `${u.base}a`;
+    } else {
+      out += u.text;
+    }
+  }
+  return out;
+}
+
+export function devanagariToRomanHinglish(text: string): string {
+  if (!text || !DEVANAGARI_TEST_RE.test(text)) {
+    return text;
+  }
+  let out = "";
+  let span = "";
+  let spanIsDev: boolean | null = null;
+  for (const ch of text) {
+    const isDev = DEVANAGARI_CHAR_RE.test(ch) && ch !== "।" && ch !== "॥";
+    if (spanIsDev === null || isDev === spanIsDev) {
+      span += ch;
+      spanIsDev = isDev;
+    } else {
+      out += spanIsDev ? transliterateDevanagariWord(span) : span.replace(/[।॥]/g, ".");
+      span = ch;
+      spanIsDev = isDev;
+    }
+  }
+  if (span) {
+    out += spanIsDev ? transliterateDevanagariWord(span) : span.replace(/[।॥]/g, ".");
+  }
+  return out.replace(/[\u0900-\u097F]/g, "").replace(/  +/g, " ");
+}
+
+/**
+ * Fallback helper so existing saved transcripts viewed/exported as Hinglish
+ * can be Roman-converted without altering timestamps or audio_peaks.
+ */
+export function convertSegmentsToHinglish(segments: Segment[]): Segment[] {
+  let changed = false;
+  const next = segments.map((seg) => {
+    const segHasDev = DEVANAGARI_TEST_RE.test(seg.text);
+    const wordsHaveDev = seg.words.some((w) => DEVANAGARI_TEST_RE.test(w.word));
+    if (!segHasDev && !wordsHaveDev) {
+      return seg;
+    }
+    changed = true;
+    return {
+      ...seg,
+      text: segHasDev ? devanagariToRomanHinglish(seg.text) : seg.text,
+      words: wordsHaveDev
+        ? seg.words.map((w) =>
+            DEVANAGARI_TEST_RE.test(w.word)
+              ? { ...w, word: devanagariToRomanHinglish(w.word) }
+              : w
+          )
+        : seg.words,
+    };
+  });
+  return changed ? next : segments;
 }
 
 export function formatSeconds(seconds: number): string {
